@@ -1,0 +1,32 @@
+[gd_scene load_steps=7 format=3]
+
+[ext_resource type="Script" path="res://scripts/game_controller.gd" id="1_controller"]
+[ext_resource type="Script" path="res://scripts/audio_manager.gd" id="2_audio"]
+[ext_resource type="Script" path="res://scripts/stage_layer.gd" id="3_stage"]
+[ext_resource type="Script" path="res://scripts/hud_layer.gd" id="4_hud"]
+[ext_resource type="Script" path="res://scripts/choice_and_movie_layer.gd" id="5_choice_movie"]
+[ext_resource type="Script" path="res://scripts/modal_layer.gd" id="6_modal"]
+
+[node name="Main" type="Node"]
+script = ExtResource("1_controller")
+
+[node name="Cs2Runtime" type="Cs2Runtime" parent="."]
+
+[node name="AudioManager" type="Node" parent="."]
+script = ExtResource("2_audio")
+
+[node name="StageLayer" type="CanvasLayer" parent="."]
+layer = 0
+script = ExtResource("3_stage")
+
+[node name="HudLayer" type="CanvasLayer" parent="."]
+layer = 10
+script = ExtResource("4_hud")
+
+[node name="ChoiceAndMovieLayer" type="CanvasLayer" parent="."]
+layer = 20
+script = ExtResource("5_choice_movie")
+
+[node name="ModalLayer" type="CanvasLayer" parent="."]
+layer = 30
+script = ExtResource("6_modal")

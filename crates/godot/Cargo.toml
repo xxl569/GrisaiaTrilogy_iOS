@@ -1,0 +1,14 @@
+[package]
+name = "grisaia_godot"
+version = "0.1.0"
+edition = "2021"
+description = "灰色三部曲 Godot 4.3 GDExtension 桥接层（单一真相源 Cs2Runtime、Panic 防火墙、160MB GPU LRU 与后台预取）"
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+cs2_core = { path = "../core" }
+godot = { version = "0.2", features = ["api-4-3"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

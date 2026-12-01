@@ -1,0 +1,15 @@
+[package]
+name = "cs2_core"
+version = "0.1.0"
+edition = "2021"
+description = "CatSystem2（灰色三部曲）纯 Rust 核心库：零拷贝 VFS、加解密、HG-3/CatScene/ANM/配置解码器"
+
+# 严禁在本 crate 引入任何 godot / gdext 依赖，所有对外输出均为纯 Rust POD 与字节缓冲
+[dependencies]
+encoding_rs = "0.8"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+memmap2 = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+zune-jpeg = "0.5"

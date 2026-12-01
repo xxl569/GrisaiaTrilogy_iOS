@@ -1,0 +1,23 @@
+[workspace]
+members = [
+    "crates/core",
+    "crates/godot",
+]
+default-members = [
+    "crates/core",
+]
+resolver = "2"
+
+# 开发期开启适度优化，避免图像解压与全量扫雷在纯调试构建中耗时过长
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# 显式强制 unwind，确保 Release / iOS 构建下 GDExtension FFI 边界的 std::panic::catch_unwind 防火墙真实生效
+[profile.release]
+panic = "unwind"
+strip = false
+lto = "thin"
+opt-level = 3

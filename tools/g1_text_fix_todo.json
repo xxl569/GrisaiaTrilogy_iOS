@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "game_id": "grisaia1",
+  "entries": [
+    {
+      "script_name": "ama07.cst",
+      "entry_index": 0,
+      "entry_kind": 48,
+      "orig_crc16": 9236,
+      "orig_text": "scene そして永遠に続く罰…",
+      "translated_text": "",
+      "command_tag": "scene"
+    },
+    {
+      "script_name": "ama07.cst",
+      "entry_index": 1,
+      "entry_kind": 48,
+      "orig_crc16": 33836,
+      "orig_text": "str 155 そして永遠に続く罰…",
+      "translated_text": "",
+      "command_tag": "str"
+    },
+    {
+      "script_name": "ama08.cst",
+      "entry_index": 0,
+      "entry_kind": 48,
+      "orig_crc16": 2654,
+      "orig_text": "scene 小さな花の咲く丘に…",
+      "translated_text": "",
+      "command_tag": "scene"
+    },
+    {
+      "script_name": "ama08.cst",
+      "entry_index": 1,
+      "entry_kind": 48,
+      "orig_crc16": 43622,
+      "orig_text": "str 155 小さな花の咲く丘に…",
+      "translated_text": "",
+      "command_tag": "str"
+    },
+    {
+      "script_name": "com38a.cst",
+      "entry_index": 57,
+      "entry_kind": 48,
+      "orig_crc16": 45439,
+      "orig_text": "str 60 ザ·近寄りがたい人",
+      "translated_text": "",
+      "command_tag": "str"
+    },
+    {
+      "script_name": "com38b.cst",
+      "entry_index": 57,
+      "entry_kind": 48,
+      "orig_crc16": 40211,
+      "orig_text": "str 60 ジューシーユージー",
+      "translated_text": "",
+      "command_tag": "str"
+    },
+    {
+      "script_name": "com38c.cst",
+      "entry_index": 57,
+      "entry_kind": 48,
+      "orig_crc16": 52928,
+      "orig_text": "str 60 ユジユジ",
+      "translated_text": "",
+      "command_tag": "str"
+    },
+    {
+      "script_name": "mak_009.cst",
+      "entry_index": 1983,
+      "entry_kind": 32,
+      "orig_crc16": 29325,
+      "orig_text": "电话那头的人是莳菜的祖父。据说是入巢家前任当主“[入巢/いりす][春亲/はるちか]”亲自打来的电话——",
+      "translated_text": ""
+    },
+    {
+      "script_name": "mak_011.cst",
+      "entry_index": 835,
+      "entry_kind": 32,
+      "orig_crc16": 37856,
+      "orig_text": "「既然这样，首先得去见入巢同学的母亲……[入巢/いりす][清夏/きよか]女士」",
+      "translated_text": ""
+    },
+    {
+      "script_name": "mak_018.cst",
+      "entry_index": 0,
+      "entry_kind": 48,
+      "orig_crc16": 58761,
+      "orig_text": "str 155 さらば狂犬、犬死にせし者よ",
+      "translated_text": "",
+      "command_tag": "str"
+    },
+    {
+      "script_name": "mak_019.cst",
+      "entry_index": 0,
+      "entry_kind": 48,
+      "orig_crc16": 2872,
+      "orig_text": "str 155 その先に大切な人が居る",
+      "translated_text": "",
+      "command_tag": "str"
+    },
+    {
+      "script_name": "sac_013.cst",
+      "entry_index": 3306,
+      "entry_kind": 48,
+      "orig_crc16": 27259,
+      "orig_text": "SEの再生",
+      "translated_text": "",
+      "command_tag": "seの再生"
+    },
+    {
+      "script_name": "sac_022.cst",
+      "entry_index": 1104,
+      "entry_kind": 33,
+      "orig_crc16": 60412,
+      "orig_text": "を",
+      "translated_text": ""
+    },
+    {
+      "script_name": "sac_bad.cst",
+      "entry_index": 0,
+      "entry_kind": 48,
+      "orig_crc16": 20725,
+      "orig_text": "scene “どうして”",
+      "translated_text": "",
+      "command_tag": "scene"
+    },
+    {
+      "script_name": "sac_bad.cst",
+      "entry_index": 1,
+      "entry_kind": 48,
+      "orig_crc16": 32490,
+      "orig_text": "str 155 “どうして”",
+      "translated_text": "",
+      "command_tag": "str"
+    }
+  ]
+}

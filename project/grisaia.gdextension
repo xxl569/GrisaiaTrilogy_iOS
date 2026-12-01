@@ -1,0 +1,10 @@
+[configuration]
+entry_symbol = "grisaia_gdext_init"
+compatibility_minimum = "4.3"
+reloadable = true
+
+[libraries]
+windows.debug.x86_64 = "res://bin/grisaia_godot.dll"
+windows.release.x86_64 = "res://bin/grisaia_godot.dll"
+ios.debug.arm64 = "res://bin/ios/libgrisaia_godot.a"
+ios.release.arm64 = "res://bin/ios/libgrisaia_godot.a"

@@ -1,0 +1,218 @@
+name: Build Grisaia1 iOS TrollStore IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: "4.3-stable"
+  GODOT_TEMPLATES_DIR_NAME: "4.3.stable"
+  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+  APP_NAME: "Grisaia1_iOS"
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-ios-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ios-
+
+      - name: Build Rust iOS arm64 static library
+        shell: bash
+        run: |
+          set -euo pipefail
+          export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET}"
+          cargo rustc --release --target aarch64-apple-ios -p grisaia_godot --crate-type=staticlib
+          mkdir -p project/bin/ios
+          cp -f target/aarch64-apple-ios/release/libgrisaia_godot.a project/bin/ios/libgrisaia_godot.a
+          ls -lh project/bin/ios/libgrisaia_godot.a
+          lipo -info project/bin/ios/libgrisaia_godot.a
+          (nm -gU project/bin/ios/libgrisaia_godot.a 2>/dev/null || true) | grep -q "grisaia_gdext_init"
+          echo "[PASS] grisaia_gdext_init symbol verified in libgrisaia_godot.a"
+
+      - name: Install ldid
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid || brew install ldid-procursus
+          fi
+          which ldid
+
+      - name: Install Godot 4.3-stable and iOS Export Templates
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_CACHE_DIR="${RUNNER_TEMP}/godot_${GODOT_VERSION}"
+          mkdir -p "${GODOT_CACHE_DIR}"
+
+          curl -fSL -o "${GODOT_CACHE_DIR}/godot.zip" \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_macos.universal.zip"
+          unzip -q -o "${GODOT_CACHE_DIR}/godot.zip" -d "${GODOT_CACHE_DIR}"
+          GODOT_BIN="${GODOT_CACHE_DIR}/Godot.app/Contents/MacOS/Godot"
+          chmod +x "${GODOT_BIN}"
+          "${GODOT_BIN}" --version
+          echo "GODOT_BIN=${GODOT_BIN}" >> "${GITHUB_ENV}"
+
+          TPL_DIR="${HOME}/Library/Application Support/Godot/export_templates/${GODOT_TEMPLATES_DIR_NAME}"
+          mkdir -p "${TPL_DIR}"
+          curl -fSL -o "${GODOT_CACHE_DIR}/templates.tpz" \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz"
+          unzip -q -o "${GODOT_CACHE_DIR}/templates.tpz" -d "${GODOT_CACHE_DIR}/tpl_extract"
+          cp -R "${GODOT_CACHE_DIR}/tpl_extract/templates/." "${TPL_DIR}/"
+          ls -lh "${TPL_DIR}"
+
+      - name: Export Godot iOS Xcode Project and PCK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p project/build/ios artifacts reports
+          "${GODOT_BIN}" --headless --path "${PWD}/project" --import --quit || true
+          "${GODOT_BIN}" --headless --path "${PWD}/project" --export-release "iOS" "build/ios/${APP_NAME}.xcodeproj"
+          "${GODOT_BIN}" --headless --path "${PWD}/project" --export-pack "iOS" "${PWD}/artifacts/${APP_NAME}.pck"
+          test -d "project/build/ios/${APP_NAME}.xcodeproj"
+          test -f "artifacts/${APP_NAME}.pck"
+          ls -lh "artifacts/${APP_NAME}.pck"
+
+      - name: Patch exported pbxproj to prevent duplicate libgrisaia_godot.a linking
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          pbx_path = Path("project/build/ios/Grisaia1_iOS.xcodeproj/project.pbxproj")
+          assert pbx_path.is_file(), f"Missing pbxproj: {pbx_path}"
+          orig = pbx_path.read_text(encoding="utf-8")
+          lines = orig.splitlines(keepends=True)
+
+          removed_lines = 0
+          in_other_ldflags = False
+          patched_lines = []
+          for line in lines:
+              # 1. 移除 Godot 自动挂入 PBXBuildFile / PBXFrameworksBuildPhase 的 libgrisaia_godot.a 引用
+              if "libgrisaia_godot.a" in line and (
+                  "in Frameworks" in line
+                  or "isa = PBXBuildFile" in line
+              ):
+                  removed_lines += 1
+                  continue
+
+              # 2. 仅在 OTHER_LDFLAGS = (...) 多行块内剔除可能由 Godot 注入的 libgrisaia_godot.a 项
+              #    （严禁触碰 PBXFileReference 的 path = "..." 字段，避免破坏 pbxproj 语法）
+              if re.search(r"\bOTHER_LDFLAGS\s*=\s*\(", line):
+                  in_other_ldflags = True
+                  patched_lines.append(line)
+                  continue
+              if in_other_ldflags:
+                  if ");" in line:
+                      in_other_ldflags = False
+                      patched_lines.append(line)
+                      continue
+                  if "libgrisaia_godot.a" in line:
+                      removed_lines += 1
+                      continue
+
+              patched_lines.append(line)
+
+          pbx_path.write_text("".join(patched_lines), encoding="utf-8")
+          print(f"[INFO] pbxproj patched: removed {removed_lines} duplicate staticlib reference line(s)")
+
+          # 校验唯一静态库物理路径与 $(PROJECT_DIR)/../../bin/ios/libgrisaia_godot.a 对齐
+          expected_a = (pbx_path.parent.parent / "../../bin/ios/libgrisaia_godot.a").resolve()
+          assert expected_a.is_file(), f"Missing staticlib at expected force_load path: {expected_a}"
+          print(f"[PASS] Verified force_load target: {expected_a} ({expected_a.stat().st_size} B)")
+          PY
+
+      - name: Build unsigned arm64 App via xcodebuild (-force_load)
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project "project/build/ios/${APP_NAME}.xcodeproj" \
+            -scheme "${APP_NAME}" \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "project/build/ios/derived" \
+            DEVELOPMENT_TEAM="" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET}" \
+            OTHER_LDFLAGS='$(inherited) -force_load $(PROJECT_DIR)/../../bin/ios/libgrisaia_godot.a -framework Security -framework CoreFoundation -framework SystemConfiguration -liconv -Wl,-no_warn_duplicate_libraries' \
+            build
+
+      - name: Strip _CodeSignature, ldid sign, package TrollStore IPA & verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          APP_CANDIDATES=(project/build/ios/derived/Build/Products/Release-iphoneos/*.app)
+          if [[ "${#APP_CANDIDATES[@]}" -eq 0 ]]; then
+            echo "[FAIL] 未找到编译产出的 .app 目录"
+            exit 1
+          fi
+          APP_PATH="${APP_CANDIDATES[0]}"
+          echo "[INFO] Built App: ${APP_PATH}"
+
+          EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${APP_PATH}/Info.plist")"
+          EXEC_PATH="${APP_PATH}/${EXEC_NAME}"
+          test -f "${EXEC_PATH}"
+          (nm -gU "${EXEC_PATH}" 2>/dev/null || true) | grep -q "grisaia_gdext_init"
+          echo "[PASS] grisaia_gdext_init symbol verified in final executable ${EXEC_NAME}"
+
+          rm -rf "${APP_PATH}/_CodeSignature"
+          ldid -SEntitlements_TrollStore.plist "${EXEC_PATH}"
+
+          python3 tools/package_trollstore_ipa.py prepare-shell \
+            --app "${APP_PATH}" \
+            --output "artifacts/Grisaia1_Shell.zip"
+
+          python3 tools/package_trollstore_ipa.py package \
+            --app-shell "artifacts/Grisaia1_Shell.zip" \
+            --pck "artifacts/${APP_NAME}.pck" \
+            --output "artifacts/Grisaia1_TrollStore.ipa" \
+            --entitlements "Entitlements_TrollStore.plist"
+
+          python3 tools/package_trollstore_ipa.py verify-ipa \
+            --ipa "artifacts/Grisaia1_TrollStore.ipa" \
+            --report "reports/ipa_report.json"
+
+          cat reports/ipa_report.json
+
+      - name: Upload TrollStore IPA, Shell.zip & verification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: Grisaia1_iOS_TrollStore
+          path: |
+            artifacts/Grisaia1_TrollStore.ipa
+            artifacts/Grisaia1_Shell.zip
+            reports/ipa_report.json
+          if-no-files-found: error
