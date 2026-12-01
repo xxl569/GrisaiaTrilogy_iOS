@@ -566,10 +566,13 @@ def cmd_package(args: argparse.Namespace) -> int:
         target_pck_name = f"{exec_name}.pck"
         shutil.copy2(pck_path, app_dir / target_pck_name)
 
-        # 同步反写工作区母包目录（坑 24）
+        # 同步反写工作区母包目录（坑 24：同时清理旧异名 .pck 防止母包残留双 PCK）
         if args.sync_app_dir:
             sync_dir = Path(args.sync_app_dir).resolve()
             if sync_dir.is_dir():
+                for old_pck in sync_dir.glob("*.pck"):
+                    if old_pck.name != target_pck_name:
+                        old_pck.unlink(missing_ok=True)
                 shutil.copy2(pck_path, sync_dir / target_pck_name)
                 print(f"[INFO] 已同步反写最新 PCK 至工作区母包: {sync_dir / target_pck_name}")
 
@@ -669,7 +672,8 @@ def cmd_verify_ipa(args: argparse.Namespace) -> int:
             errors.append(f"缺少 {info_entry}")
             exec_name = ""
         else:
-            info = plistlib.loads(zf.read(info_entry))
+            raw_info = zf.read(info_entry)
+            info = plistlib.loads(raw_info)
             exec_name = str(info.get("CFBundleExecutable", "")).strip()
             report["bundle_identifier"] = str(info.get("CFBundleIdentifier", ""))
             report["executable_name"] = exec_name
@@ -680,6 +684,17 @@ def cmd_verify_ipa(args: argparse.Namespace) -> int:
                 "MinimumOSVersion": info.get("MinimumOSVersion"),
             }
             report["info_plist_checks"] = plist_checks
+            # 若 Info.plist 为 XML 文本，拦截关键键重复定义（防 additional_plist_content 与导出选项冲突）
+            if raw_info.lstrip().startswith(b"<?xml") or b"<plist" in raw_info[:256]:
+                xml_txt = raw_info.decode("utf-8", errors="replace")
+                for dup_key in (
+                    "UIFileSharingEnabled",
+                    "LSSupportsOpeningDocumentsInPlace",
+                    "ITSAppUsesNonExemptEncryption",
+                ):
+                    cnt = xml_txt.count(f"<key>{dup_key}</key>")
+                    if cnt > 1:
+                        errors.append(f"Info.plist 中 {dup_key} 键重复出现 {cnt} 次（可能导致 iOS 解析冲突）")
             if not exec_name:
                 errors.append("Info.plist 缺少 CFBundleExecutable")
             if plist_checks["UIFileSharingEnabled"] is not True:
@@ -721,8 +736,15 @@ def cmd_verify_ipa(args: argparse.Namespace) -> int:
                         if bad in ents:
                             errors.append(f"二进制包含禁用私有权限（坑2）: {bad}")
 
-            # 5. 校验同名 .pck
+            # 5. 校验唯一且与主可执行文件同名的 .pck
             pck_entry = app_prefix + f"{exec_name}.pck"
+            extra_pcks = [
+                n
+                for n in names
+                if n.startswith(app_prefix) and n.lower().endswith(".pck") and n != pck_entry
+            ]
+            if extra_pcks:
+                errors.append(f"IPA 包含多余的异名 PCK 文件: {extra_pcks}")
             if pck_entry not in names:
                 errors.append(f"缺少与主可执行文件同名的 PCK: {pck_entry}")
             else:

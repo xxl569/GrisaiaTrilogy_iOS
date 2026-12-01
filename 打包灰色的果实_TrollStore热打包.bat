@@ -43,9 +43,9 @@ if errorlevel 1 (
 
 echo [2/3] 注入最新 PCK 并重签生成 TrollStore IPA ...
 set "SYNC_ARG="
-if exist "%BUILD_DIR%\Grisaia1_iOS.app\Info.plist" set "SYNC_ARG=--sync-app-dir ""%BUILD_DIR%\Grisaia1_iOS.app"""
+if exist "%BUILD_DIR%\Grisaia1_iOS.app\Info.plist" set SYNC_ARG=--sync-app-dir "%BUILD_DIR%\Grisaia1_iOS.app"
 set "LDID_ARG="
-if exist "%LDID_EXE%" set "LDID_ARG=--ldid ""%LDID_EXE%"""
+if exist "%LDID_EXE%" set LDID_ARG=--ldid "%LDID_EXE%"
 python "%REPO_DIR%tools\package_trollstore_ipa.py" package --app-shell "%SHELL_ZIP%" --pck "%OUT_PCK%" --output "%OUT_IPA%" --entitlements "%ENT_PLIST%" %LDID_ARG% %SYNC_ARG%
 if errorlevel 1 (
     echo [FAIL] package 失败！

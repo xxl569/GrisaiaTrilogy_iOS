@@ -906,6 +906,10 @@ func is_ui_hidden() -> bool:
 	return _ui_hidden
 
 
+func reset_gesture_state() -> void:
+	_reset_gesture_state()
+
+
 func _reset_gesture_state() -> void:
 	_active_touches.clear()
 	_gesture_consumed = false
@@ -961,11 +965,12 @@ func _on_click_catcher_gui_input(event: InputEvent) -> void:
 				_gesture_consumed = true
 				stop_skip_auto_requested.emit()
 		else:
+			var had_touch := _active_touches.has(st.index)
 			_active_touches.erase(st.index)
 			if _active_touches.is_empty():
 				var was_consumed := _gesture_consumed
 				_gesture_consumed = false
-				if not was_consumed:
+				if had_touch and not was_consumed:
 					_handle_single_tap_action()
 		get_viewport().set_input_as_handled()
 		return
@@ -979,7 +984,8 @@ func _on_click_catcher_gui_input(event: InputEvent) -> void:
 			if _active_touches.size() == 1 and not _gesture_consumed:
 				var start_p: Vector2 = rec["start"]
 				if start_p.y - sd.position.y > SWIPE_UP_THRESHOLD:
-					_gesture_consumed = true
+					# 上滑拉起履历弹窗会立刻遮挡 ClickCatcher 并吞掉抬起事件，必须即时清零触控状态防幽灵触点残留
+					_reset_gesture_state()
 					open_log_requested.emit()
 		get_viewport().set_input_as_handled()
 		return
@@ -1022,7 +1028,7 @@ func _on_click_catcher_gui_input(event: InputEvent) -> void:
 			return
 		if _mouse_pressed and not _mouse_drag_consumed:
 			if _mouse_start_pos.y - mm.position.y > SWIPE_UP_THRESHOLD:
-				_mouse_drag_consumed = true
+				_reset_gesture_state()
 				open_log_requested.emit()
 				get_viewport().set_input_as_handled()
 

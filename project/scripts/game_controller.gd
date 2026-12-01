@@ -356,8 +356,36 @@ func _auto_detect_assets_dir(profile_id: String) -> String:
 	return _auto_detect_assets_dir_from_root(user_root, profile_id, allow_pc_fallback)
 
 
-## 选择用于 BYOA 指引页展示的候选扫描目录（未齐备时也能向用户准确汇报已放进哪些封包）。
-func _resolve_byoa_scan_dir(opts: Dictionary) -> String:
+## 统计指定目录中命中的非空 BYOA 核心资产数量（用于多候选目录共存时优先定位用户已导入的目录）。
+func _count_byoa_hits_in_dir(dir_path: String, profile_id: String) -> int:
+	if dir_path.is_empty() or not DirAccess.dir_exists_absolute(dir_path):
+		return 0
+	var da := DirAccess.open(dir_path)
+	if da == null:
+		return 0
+	var wanted := {}
+	for fn in BYOA_CORE_ARCHIVES:
+		wanted[str(fn).to_lower()] = true
+	if profile_id == "grisaia1":
+		wanted[BYOA_UIF_FILE.to_lower()] = true
+		for pfn in BYOA_G1_PCM_ARCHIVES:
+			wanted[str(pfn).to_lower()] = true
+	var hits := 0
+	da.list_dir_begin()
+	var item := da.get_next()
+	while not item.is_empty():
+		if not da.current_is_dir() and item != "." and item != "..":
+			var lo := item.to_lower()
+			var is_match := wanted.has(lo) or (lo.begins_with("pcm_") and lo.ends_with(".int")) or lo == "image.lst"
+			if is_match and _file_size_positive(dir_path.path_join(item)):
+				hits += 1
+		item = da.get_next()
+	da.list_dir_end()
+	return hits
+
+
+## 选择用于 BYOA 指引页展示的候选扫描目录（按与 _auto_detect_assets_dir_from_root 一致的候选集，优先选命中文件最多的目录，避免空目录遮挡进度）。
+func _resolve_byoa_scan_dir_from_root(user_root: String, opts: Dictionary, allow_pc_fallback: bool) -> String:
 	var profile_id := str(opts.get("profile", "grisaia1")).strip_edges().to_lower()
 	if profile_id.is_empty():
 		profile_id = "grisaia1"
@@ -365,24 +393,47 @@ func _resolve_byoa_scan_dir(opts: Dictionary) -> String:
 	if not explicit.is_empty():
 		return explicit
 
-	var detected := _auto_detect_assets_dir(profile_id)
+	var detected := _auto_detect_assets_dir_from_root(user_root, profile_id, allow_pc_fallback)
 	if not detected.is_empty():
 		return detected
 
-	var user_root := ProjectSettings.globalize_path("user://")
-	if profile_id == "grisaia1":
-		var cn_dir := _find_subdir_ci(user_root, "果实")
-		if not cn_dir.is_empty():
-			return cn_dir
+	var existing_candidates: Array[String] = []
 	var byoa_dir := _find_subdir_ci(user_root, "byoa")
 	if not byoa_dir.is_empty():
 		var byoa_prof := _find_subdir_ci(byoa_dir, profile_id)
 		if not byoa_prof.is_empty():
-			return byoa_prof
+			existing_candidates.append(byoa_prof)
+	if profile_id == "grisaia1":
+		var cn_dir := _find_subdir_ci(user_root, "果实")
+		if not cn_dir.is_empty():
+			existing_candidates.append(cn_dir)
 	var prof_dir := _find_subdir_ci(user_root, profile_id)
 	if not prof_dir.is_empty():
-		return prof_dir
-	return user_root
+		existing_candidates.append(prof_dir)
+	existing_candidates.append(user_root)
+
+	var best_dir := ""
+	var best_hits := -1
+	for cand in existing_candidates:
+		var h := _count_byoa_hits_in_dir(cand, profile_id)
+		if h > best_hits:
+			best_hits = h
+			best_dir = cand
+	if best_hits > 0:
+		return best_dir
+
+	# 若全部候选目录均为空，则优先展示已创建的专用目录（果实 -> byoa/<profile> -> <profile> -> user://）
+	if profile_id == "grisaia1":
+		var cn_empty := _find_subdir_ci(user_root, "果实")
+		if not cn_empty.is_empty():
+			return cn_empty
+	return existing_candidates[0] if not existing_candidates.is_empty() else user_root
+
+
+func _resolve_byoa_scan_dir(opts: Dictionary) -> String:
+	var user_root := ProjectSettings.globalize_path("user://")
+	var allow_pc_fallback := (OS.get_name() == "Windows") and (not OS.has_feature("mobile"))
+	return _resolve_byoa_scan_dir_from_root(user_root, opts, allow_pc_fallback)
 
 
 ## 在调用 Cs2Runtime.init_engine* 前执行轻量资产完备性预检（大小写不敏感，零重度解包，不触发 Rust 初始化）。
@@ -409,6 +460,27 @@ func inspect_byoa_assets(opts: Dictionary) -> Dictionary:
 							pcm_any_count += 1
 				item = da.get_next()
 			da.list_dir_end()
+
+	if profile_id != "grisaia1":
+		var has_scene := present_lower.has("scene.int")
+		var has_image := present_lower.has("image.int") or present_lower.has("image.lst")
+		var g_missing: Array[String] = []
+		if not has_image:
+			g_missing.append("image.int / image.lst")
+		if not has_scene:
+			g_missing.append("scene.int")
+		var g_found := (1 if has_image else 0) + (1 if has_scene else 0)
+		return {
+			"profile": profile_id,
+			"scanned_dir": scan_dir,
+			"ready": has_scene and has_image,
+			"found_core_count": g_found,
+			"total_core_count": 2,
+			"pcm_found_count": pcm_any_count,
+			"pcm_expected_count": 0,
+			"has_uif": present_lower.has(BYOA_UIF_FILE.to_lower()),
+			"missing_files": g_missing,
+		}
 
 	var missing_files: Array[String] = []
 	var found_base := 0
@@ -477,14 +549,23 @@ func _attempt_boot_with_byoa_preflight(from_user_trigger: bool, seamless_title_o
 			modal_layer.show_toast("仍缺少 %d 项核心资产，请确认完整导入后再试" % missing_arr.size(), 2.8)
 		return false
 
-	_awaiting_byoa = false
-	modal_layer.hide_byoa_guide()
-
 	var ok := initialize_from_options(_cli_opts)
 	if not ok:
+		# 若封包文件损坏导致初始化失败，必须保持在 BYOA 指引页并允许继续重扫，严禁隐藏指引页卡死黑屏
 		var err_msg := str(runtime.call("get_last_error")) if runtime != null else "Cs2Runtime 未加载"
+		_awaiting_byoa = true
+		var fail_report := report.duplicate(true)
+		var fail_missing: Array = fail_report.get("missing_files", []).duplicate()
+		fail_missing.append("引擎挂载失败（疑似封包损坏或拷贝不完整）：%s" % err_msg)
+		fail_report["missing_files"] = fail_missing
+		fail_report["ready"] = false
+		_last_byoa_report = fail_report
+		modal_layer.show_byoa_guide(fail_report)
 		modal_layer.show_toast("引擎初始化失败：" + err_msg, 5.0)
 		return false
+
+	_awaiting_byoa = false
+	modal_layer.hide_byoa_guide()
 
 	var jump_script := str(_cli_opts.get("script", "")).strip_edges()
 	var skip_intro := bool(_cli_opts.get("skip_intro", false))
@@ -704,6 +785,7 @@ func _on_open_log_requested() -> void:
 	if not _in_gameplay or choice_movie_layer.is_movie_active() or choice_movie_layer.is_eyecatch_active() or modal_layer.is_any_blocking_modal_open():
 		return
 	_on_stop_skip_auto()
+	hud_layer.reset_gesture_state()
 	_log_trigger_count += 1
 	log_requested_signal.emit()
 	modal_layer.log_panel.open_panel()
@@ -717,6 +799,7 @@ func _on_open_menu_requested() -> void:
 	if not _in_gameplay or choice_movie_layer.is_movie_active() or choice_movie_layer.is_eyecatch_active() or modal_layer.is_any_blocking_modal_open():
 		return
 	_on_stop_skip_auto()
+	hud_layer.reset_gesture_state()
 	_panel_opened_from_title = false
 	audio_mgr.play_sysvoice_event("menu_open")
 	modal_layer.config_panel.open_panel("menu", false, _in_recollection)
@@ -1139,11 +1222,13 @@ func _apply_vm_delta(delta: Dictionary) -> void:
 	match state_str:
 		"waiting_choice":
 			_on_stop_skip_auto()
+			hud_layer.reset_gesture_state()
 			var seq := int(delta.get("choice_seq", 0))
 			var opts: Array = delta.get("choices", [])
 			choice_movie_layer.show_choices(seq, opts)
 		"waiting_movie":
 			_on_stop_skip_auto()
+			hud_layer.reset_gesture_state()
 			choice_movie_layer.hide_choices()
 			var mname := str(delta.get("movie_name", ""))
 			var prefs: Dictionary = runtime.call("get_preferences")
@@ -1152,6 +1237,7 @@ func _apply_vm_delta(delta: Dictionary) -> void:
 			choice_movie_layer.play_movie(mname, mskip, mvol)
 		"waiting_eyecatch":
 			_on_stop_skip_auto()
+			hud_layer.reset_gesture_state()
 			choice_movie_layer.hide_choices()
 			var ec_var: Variant = delta.get("eyecatch", null)
 			if ec_var is Dictionary:
@@ -1250,6 +1336,8 @@ func _process(delta: float) -> void:
 func _notification(what: int) -> void:
 	match what:
 		NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_APPLICATION_FOCUS_OUT:
+			if hud_layer != null:
+				hud_layer.reset_gesture_state()
 			if audio_mgr != null:
 				audio_mgr.pause_all_for_lifecycle()
 			if choice_movie_layer != null:

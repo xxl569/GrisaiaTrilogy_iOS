@@ -47,7 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET}"
-          cargo rustc --release --target aarch64-apple-ios -p grisaia_godot --crate-type=staticlib
+          cargo rustc --release --target aarch64-apple-ios -p grisaia_godot --lib --crate-type=staticlib
           mkdir -p project/bin/ios
           cp -f target/aarch64-apple-ios/release/libgrisaia_godot.a project/bin/ios/libgrisaia_godot.a
           ls -lh project/bin/ios/libgrisaia_godot.a
@@ -112,20 +112,46 @@ jobs:
           orig = pbx_path.read_text(encoding="utf-8")
           lines = orig.splitlines(keepends=True)
 
+          # 1. 收集所有引用 libgrisaia_godot.a 的 PBXBuildFile UUID（防止跨 Frameworks/Embed/Resources/CopyFiles 留下悬空引用）
+          dead_build_uuids = set()
+          for line in lines:
+              if "libgrisaia_godot.a" in line and "isa = PBXBuildFile" in line:
+                  m_uuid = re.match(r"^\s*([0-9A-Fa-f]{24})\b", line)
+                  if m_uuid:
+                      dead_build_uuids.add(m_uuid.group(1))
+
           removed_lines = 0
           in_other_ldflags = False
           patched_lines = []
           for line in lines:
-              # 1. 移除 Godot 自动挂入 PBXBuildFile / PBXFrameworksBuildPhase 的 libgrisaia_godot.a 引用
+              # 1a. 移除 libgrisaia_godot.a 的 PBXBuildFile 条目与所有 BuildPhase 中对应的 UUID 引用
               if "libgrisaia_godot.a" in line and (
-                  "in Frameworks" in line
-                  or "isa = PBXBuildFile" in line
+                  "isa = PBXBuildFile" in line
+                  or "in Frameworks" in line
+                  or "in Embed Frameworks" in line
+                  or "in Resources" in line
+                  or "in Copy Files" in line
               ):
                   removed_lines += 1
                   continue
+              if dead_build_uuids:
+                  m_ref = re.match(r"^\s*([0-9A-Fa-f]{24})\b", line)
+                  if m_ref and m_ref.group(1) in dead_build_uuids:
+                      removed_lines += 1
+                      continue
 
-              # 2. 仅在 OTHER_LDFLAGS = (...) 多行块内剔除可能由 Godot 注入的 libgrisaia_godot.a 项
-              #    （严禁触碰 PBXFileReference 的 path = "..." 字段，避免破坏 pbxproj 语法）
+              # 2a. 处理单行 OTHER_LDFLAGS = "...";
+              if re.search(r"\bOTHER_LDFLAGS\s*=\s*\"", line) and (
+                  "libgrisaia_godot.a" in line or "-lgrisaia_godot" in line
+              ):
+                  cleaned = re.sub(r'(?:-force_load\s+)?[^\s"]*libgrisaia_godot\.a', "", line)
+                  cleaned = re.sub(r"-lgrisaia_godot\b", "", cleaned)
+                  removed_lines += 1
+                  patched_lines.append(cleaned)
+                  continue
+
+              # 2b. 仅在 OTHER_LDFLAGS = (...) 多行块内剔除可能由 Godot 注入的 libgrisaia_godot.a / -lgrisaia_godot 项
+              #     （严禁触碰 PBXFileReference 的 path = "..." 字段，避免破坏 pbxproj 语法）
               if re.search(r"\bOTHER_LDFLAGS\s*=\s*\(", line):
                   in_other_ldflags = True
                   patched_lines.append(line)
@@ -135,14 +161,17 @@ jobs:
                       in_other_ldflags = False
                       patched_lines.append(line)
                       continue
-                  if "libgrisaia_godot.a" in line:
+                  if "libgrisaia_godot.a" in line or "-lgrisaia_godot" in line:
                       removed_lines += 1
                       continue
 
               patched_lines.append(line)
 
           pbx_path.write_text("".join(patched_lines), encoding="utf-8")
-          print(f"[INFO] pbxproj patched: removed {removed_lines} duplicate staticlib reference line(s)")
+          print(
+              f"[INFO] pbxproj patched: dead_build_uuids={len(dead_build_uuids)}, "
+              f"removed/cleaned {removed_lines} duplicate staticlib reference line(s)"
+          )
 
           # 校验唯一静态库物理路径与 $(PROJECT_DIR)/../../bin/ios/libgrisaia_godot.a 对齐
           expected_a = (pbx_path.parent.parent / "../../bin/ios/libgrisaia_godot.a").resolve()
@@ -193,7 +222,8 @@ jobs:
 
           python3 tools/package_trollstore_ipa.py prepare-shell \
             --app "${APP_PATH}" \
-            --output "artifacts/Grisaia1_Shell.zip"
+            --output "artifacts/Grisaia1_Shell.zip" \
+            --strip-pck
 
           python3 tools/package_trollstore_ipa.py package \
             --app-shell "artifacts/Grisaia1_Shell.zip" \
