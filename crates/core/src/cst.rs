@@ -7,8 +7,9 @@
 
 use flate2::{Decompress, FlushDecompress, Status};
 
-use crate::encoding::{decode_with_policy, EncodingPolicy, UifTable};
+use crate::encoding::{decode_cp932, decode_with_policy, EncodingPolicy, UifTable};
 use crate::error::{Cs2Error, Result};
+use crate::profile_g3::translate_g3_chapter_title;
 use crate::text_fix::{ControlCodeCheckMode, TextFixOverlay};
 
 /// `.cst` 单条记录类型。
@@ -306,7 +307,14 @@ impl CatScene {
                 .unwrap_or(body.len() - payload_start);
             let payload_bytes = &body[payload_start..payload_start + nul_rel];
 
-            let mut text = decode_with_policy(payload_bytes, policy, uif);
+            let mut text = if policy == EncodingPolicy::Gb18030WishHouseV1
+                && kind == CstEntryKind::Command
+            {
+                decode_g3_wishhouse_command_bytes(payload_bytes)
+                    .unwrap_or_else(|| decode_with_policy(payload_bytes, policy, uif))
+            } else {
+                decode_with_policy(payload_bytes, policy, uif)
+            };
             let mut patched = false;
 
             if let Some(overlay) = text_fix {
@@ -371,6 +379,57 @@ pub fn tokenize_cs2_command(line: &str) -> Vec<String> {
         tokens.push(current);
     }
     tokens
+}
+
+/// 第三部心愿屋 V1 未汉化章名指令（105 处 `str 155 <CP932>` + 6 处直写 `scene <CP932>`）专用解码器：
+/// 先从原始字节按 CP932 还原日文章名，再查 73 条内置中文译表转简体中文；非章名指令返回 `None` 走常规 GB18030。
+fn decode_g3_wishhouse_command_bytes(raw: &[u8]) -> Option<String> {
+    let trimmed = trim_ascii_start(raw);
+    // 匹配 `str 155 <title>`
+    if trimmed.len() >= 8
+        && trimmed[..3].eq_ignore_ascii_case(b"str")
+        && trimmed[3].is_ascii_whitespace()
+    {
+        let after_str = trim_ascii_start(&trimmed[3..]);
+        if after_str.len() >= 4
+            && &after_str[..3] == b"155"
+            && after_str[3].is_ascii_whitespace()
+        {
+            let title_bytes = trim_ascii_start(&after_str[3..]);
+            if !title_bytes.is_empty() && !title_bytes.starts_with(b"#str") {
+                let jp = decode_cp932(title_bytes);
+                let clean_jp = jp.trim();
+                let final_title = translate_g3_chapter_title(clean_jp).unwrap_or(clean_jp);
+                return Some(format!("str 155 {final_title}"));
+            }
+        }
+    }
+    // 匹配直写 `scene <title>`（排除 `scene #str155`）
+    if trimmed.len() >= 6
+        && trimmed[..5].eq_ignore_ascii_case(b"scene")
+        && trimmed[5].is_ascii_whitespace()
+    {
+        let title_bytes = trim_ascii_start(&trimmed[5..]);
+        if !title_bytes.is_empty()
+            && !title_bytes.starts_with(b"#str")
+            && !title_bytes.starts_with(b"$str")
+        {
+            let jp = decode_cp932(title_bytes);
+            let clean_jp = jp.trim();
+            let final_title = translate_g3_chapter_title(clean_jp).unwrap_or(clean_jp);
+            return Some(format!("scene {final_title}"));
+        }
+    }
+    None
+}
+
+#[inline]
+fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    &bytes[i..]
 }
 
 #[inline]

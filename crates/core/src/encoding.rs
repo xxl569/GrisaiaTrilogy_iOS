@@ -19,8 +19,10 @@ pub enum EncodingPolicy {
     RawShiftJis,
     /// Shift-JIS + UIF 字符替换（如第一部汉化底座 `UPDATE01.INT` + `uif_config.json`）。
     ShiftJisWithUif,
-    /// 简体中文 GB18030（如第二部 `Grisaia2_cn.cpk`、第三部中文 `scene.int`）。
+    /// 简体中文 GB18030（如第二部 `Grisaia2_cn.cpk`）。
     Gb18030,
+    /// 第三部心愿屋 V1 补丁 GB18030（复刻 `Grisaia3_cn.exe` 37B 补丁：放宽双字节边界 `<=0xFE` 并将显示层 CP932 `0x8179/0x817A` `【】` 转为 GBK `0xA1BE/0xA1BF`）。
+    Gb18030WishHouseV1,
     /// 原生 UTF-8（如外置 `patch/text_fix.json` 与现代文本补丁）。
     Utf8,
 }
@@ -128,6 +130,51 @@ pub fn decode_cp932(bytes: &[u8]) -> String {
     encoding_rs::SHIFT_JIS.decode(bytes).0.into_owned()
 }
 
+/// 解码第三部心愿屋 V1 补丁字节流（严格复刻 `Grisaia3_cn.exe` 37B 补丁逻辑）。
+///
+/// 按 GB18030 多字节边界步进扫描：仅当双字节对齐命中 CP932 书名括号 `0x81 0x79` / `0x81 0x7A` 时，
+/// 转换为 GBK `0xA1 0xBE`（`【`）/ `0xA1 0xBF`（`】`），随后整体经 `GB18030` 解码为 UTF-8，
+/// 杜绝跨字节边界误判或二次污染。
+pub fn decode_gb18030_wishhouse_v1(bytes: &[u8]) -> String {
+    // 快路径：若不含 0x81 引导字节则零额外分配直接解码
+    if !bytes.contains(&0x81) {
+        return encoding_rs::GB18030.decode(bytes).0.into_owned();
+    }
+    let mut patched = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i < len {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            patched.push(b0);
+            i += 1;
+        } else if (0x81..=0xFE).contains(&b0) && i + 1 < len {
+            let b1 = bytes[i + 1];
+            if b0 == 0x81 && b1 == 0x79 {
+                patched.push(0xA1);
+                patched.push(0xBE);
+                i += 2;
+            } else if b0 == 0x81 && b1 == 0x7A {
+                patched.push(0xA1);
+                patched.push(0xBF);
+                i += 2;
+            } else if (0x30..=0x39).contains(&b1) && i + 3 < len {
+                // GB18030 四字节序列
+                patched.extend_from_slice(&bytes[i..i + 4]);
+                i += 4;
+            } else {
+                patched.push(b0);
+                patched.push(b1);
+                i += 2;
+            }
+        } else {
+            patched.push(b0);
+            i += 1;
+        }
+    }
+    encoding_rs::GB18030.decode(&patched).0.into_owned()
+}
+
 /// 按指定的 `EncodingPolicy` 将原始字节流解码为 UTF-8 字符串。
 ///
 /// 仅当 `policy == EncodingPolicy::ShiftJisWithUif` 且提供了 `uif` 时才会触发 UIF 字符映射，
@@ -144,6 +191,7 @@ pub fn decode_with_policy(bytes: &[u8], policy: EncodingPolicy, uif: Option<&Uif
             }
         }
         EncodingPolicy::Gb18030 => encoding_rs::GB18030.decode(bytes).0.into_owned(),
+        EncodingPolicy::Gb18030WishHouseV1 => decode_gb18030_wishhouse_v1(bytes),
         EncodingPolicy::Utf8 => {
             let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
             String::from_utf8_lossy(clean).into_owned()

@@ -733,6 +733,7 @@ fn test_g1_reachable_and_trilogy_vm_smoke_zero_unknown_core_cmds() {
                 }
                 Some(VmRunState::EndedToTitle)
                 | Some(VmRunState::EndedRecollection)
+                | Some(VmRunState::EndedToDaveSelect)
                 | Some(VmRunState::Idle)
                 | None => break,
             }
@@ -835,6 +836,7 @@ fn test_g1_reachable_and_trilogy_vm_smoke_zero_unknown_core_cmds() {
                     }
                     Some(VmRunState::EndedToTitle)
                 | Some(VmRunState::EndedRecollection)
+                | Some(VmRunState::EndedToDaveSelect)
                 | Some(VmRunState::Idle)
                 | None => break,
                 }

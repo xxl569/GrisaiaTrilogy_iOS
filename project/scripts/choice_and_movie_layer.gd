@@ -32,6 +32,7 @@ const SKIP_DEBOUNCE_MS := 300
 var _runtime: Node = null
 var _audio_mgr: Node = null
 var _font: Font = null
+var _logical_size := Vector2(1024.0, 576.0)
 
 # 分支选项层
 var _choice_blocker: Control = null
@@ -89,7 +90,13 @@ var _ec_place_rect: TextureRect = null
 var _ec_card_rect: TextureRect = null
 
 var _ec_active: bool = false
+var _ec_style: String = "grisaia12"
+var _ec_last_style: String = "grisaia12"
 var _ec_kind: String = ""
+var _ec_asset_name: String = "eyecatch"
+var _ec_canvas_size := Vector2(1024.0, 576.0)
+var _ec_hamon_max_frame: int = 25
+var _ec_bgi1_entry: int = 1
 var _ec_elapsed: float = 0.0
 var _ec_started_ms: int = 0
 var _ec_press_started: bool = false
@@ -525,21 +532,40 @@ func _build_movie_ui() -> void:
 	_movie_overlay.add_child(_movie_skip_hint)
 
 
-func setup(runtime_node: Node, audio_mgr: Node) -> void:
+func setup(runtime_node: Node, audio_mgr: Node, logical_w: int = 1024, logical_h: int = 576) -> void:
 	_runtime = runtime_node
 	_audio_mgr = audio_mgr
+	_logical_size = Vector2(float(maxi(logical_w, 320)), float(maxi(logical_h, 180)))
+	_apply_choice_layout_for_viewport()
 	_load_vfs_choice_textures()
+
+
+func _apply_choice_layout_for_viewport() -> void:
+	var is_720p := _logical_size.x > 1024.0
+	var btn_sz := Vector2(720.0, 68.0) if is_720p else Vector2(560.0, 56.0)
+	var fsz := 24 if is_720p else 21
+	if _choice_vbox != null:
+		_choice_vbox.add_theme_constant_override("separation", 18 if is_720p else 14)
+	for btn in _choice_buttons:
+		btn.custom_minimum_size = btn_sz
+		btn.add_theme_font_size_override("font_size", fsz)
 
 
 func _load_vfs_choice_textures() -> void:
 	if _runtime == null or not _runtime.has_method("load_ui_hg3_entry"):
 		return
+	_choice_tex_normal = null
+	_choice_tex_hover = null
 	var n_res: Dictionary = _runtime.call("load_ui_hg3_entry", "sel2", 100)
 	if not bool(n_res.get("ok", false)):
 		n_res = _runtime.call("load_ui_hg3_entry", "sys_sel", 0)
+	if not bool(n_res.get("ok", false)):
+		n_res = _runtime.call("load_ui_hg3_entry", "sys_select", 0)
 	var h_res: Dictionary = _runtime.call("load_ui_hg3_entry", "sel2", 300)
 	if not bool(h_res.get("ok", false)):
 		h_res = _runtime.call("load_ui_hg3_entry", "sys_sel", 2)
+	if not bool(h_res.get("ok", false)):
+		h_res = _runtime.call("load_ui_hg3_entry", "sys_select", 1)
 
 	if bool(n_res.get("ok", false)):
 		_choice_tex_normal = n_res.get("texture", null)
@@ -1068,10 +1094,11 @@ func stop_movie_immediately(notify_vm: bool) -> void:
 		_video_player.stream = null
 	if _movie_overlay != null:
 		_movie_overlay.visible = false
-	if _audio_mgr != null and _audio_mgr.has_method("resume_after_movie"):
-		_audio_mgr.call("resume_after_movie")
 	if notify_vm:
 		movie_completed.emit(mname, true, freed)
+	# 仅在回调未串联起播下一段影片（如 BLA_M001 三段连播）时恢复 BGM，杜绝段间闪响
+	if not _movie_active and _audio_mgr != null and _audio_mgr.has_method("resume_after_movie"):
+		_audio_mgr.call("resume_after_movie")
 
 
 func set_movie_paused(paused: bool) -> void:
@@ -1114,10 +1141,28 @@ func _split_ec_digits(val: int, is_year: bool) -> Array[int]:
 	return [val % 10, clampi(val / 10, 0, 5)]
 
 
+## 按第三部 720p `eyecatch.fes` L997-L1016 原厂公式拆解年份数字（支持 $154<0 取绝对值与 $154>=1000 扩展码）。
+func _split_ec_year_g3(raw_val: int) -> Array[int]:
+	var y: int = abs(raw_val)
+	if y >= 1000:
+		var y0 := y % 100
+		if y0 > 10:
+			y0 = 10
+		var y1 := (y / 100) - 10
+		if (y / 100) >= 20 or y1 < 0:
+			y1 = 10
+		return [clampi(y0, 0, 10), clampi(y1, 0, 10)]
+	if y >= 110:
+		return [10, 10]
+	if y >= 100:
+		return [10, 1]
+	return [y % 10, clampi(y / 10, 0, 10)]
+
+
 func _bind_ec_entry(rect: TextureRect, slot_tag: String, entry_id: int) -> bool:
 	if _runtime == null or not _runtime.has_method("load_eyecatch_entry"):
 		return false
-	var res: Dictionary = _runtime.call("load_eyecatch_entry", slot_tag, "eyecatch", entry_id)
+	var res: Dictionary = _runtime.call("load_eyecatch_entry", slot_tag, _ec_asset_name, entry_id)
 	if not bool(res.get("ok", false)):
 		rect.texture = null
 		rect.visible = false
@@ -1134,7 +1179,24 @@ func _bind_ec_entry(rect: TextureRect, slot_tag: String, entry_id: int) -> bool:
 	return true
 
 
-## 启动原版 Eyecatch 过场演出（覆盖 eyecatch02 / eyecatch / eyecatch_no_se）。
+func _apply_ec_stage_canvas(canvas_w: float, canvas_h: float) -> void:
+	_ec_canvas_size = Vector2(canvas_w, canvas_h)
+	_ec_stage.size = _ec_canvas_size
+	_ec_pl0.size = _ec_canvas_size
+	_ec_bg_rect.size = _ec_canvas_size
+	_ec_ebg0_rect.size = _ec_canvas_size
+	_ec_pl1.size = _ec_canvas_size
+	_ec_pl2.size = _ec_canvas_size
+	_ec_pl3.size = _ec_canvas_size
+	_ec_card_rect.size = _ec_canvas_size
+	var vp_sz := get_viewport().get_visible_rect().size if get_viewport() != null else _logical_size
+	if vp_sz.x > 0.0 and vp_sz.y > 0.0:
+		_ec_stage.scale = Vector2(vp_sz.x / canvas_w, vp_sz.y / canvas_h)
+	else:
+		_ec_stage.scale = Vector2.ONE
+
+
+## 启动原版 Eyecatch 过场演出（严格按 `style` 枚举分发：Grisaia3 走 720p `sys_eyecatch.hg3` 无 1.25× 二次缩放与 se906；Grisaia12 走 576p `eyecatch.hg3`）。
 func play_eyecatch(ec_dict: Dictionary) -> void:
 	if _ec_active:
 		stop_eyecatch_immediately(false)
@@ -1142,12 +1204,9 @@ func play_eyecatch(ec_dict: Dictionary) -> void:
 		call_deferred("_emit_eyecatch_completed", str(ec_dict.get("kind", "")), false)
 		return
 
-	# 自适应逻辑画布比例（G1/G2 1024x576 为 1:1，G3 1280x720 自动缩放 1.25x）
-	var vp_sz := get_viewport().get_visible_rect().size if get_viewport() != null else Vector2(1024.0, 576.0)
-	if vp_sz.x > 0.0 and vp_sz.y > 0.0:
-		_ec_stage.scale = Vector2(vp_sz.x / 1024.0, vp_sz.y / 576.0)
-
-	_ec_kind = str(ec_dict.get("kind", "eyecatch02")).to_lower()
+	_ec_style = str(ec_dict.get("style", "grisaia12")).strip_edges().to_lower()
+	_ec_last_style = _ec_style
+	_ec_kind = str(ec_dict.get("kind", "eyecatch02")).strip_edges().to_lower()
 	_ec_elapsed = 0.0
 	_ec_hamon_frame = -1
 	_ec_datedisp_started = false
@@ -1158,8 +1217,13 @@ func play_eyecatch(ec_dict: Dictionary) -> void:
 
 	_clear_ec_visuals_only()
 
-	if _ec_kind == "eyecatch02":
-		# 1. 背景 $str50 + e_bg[0]
+	if _ec_style == "grisaia3":
+		# 第三部 720p `sys_eyecatch.hg3` 原生多图层水波/日期动画（严禁 1.25× 二次缩放，严禁播放 se906）
+		_ec_asset_name = "sys_eyecatch"
+		_ec_hamon_max_frame = 24 # 原盘 eyecatch.fes L1046: \200 < 25 -> 1100..1124 共 25 帧
+		_apply_ec_stage_canvas(1280.0, 720.0)
+		_ec_pl3.pivot_offset = Vector2(512.0, 0.0) # 原盘 eyecatch.fes L941: pl[3] BASE=(512,0)
+
 		var bg_name := str(ec_dict.get("bg_name", "")).strip_edges()
 		if not bg_name.is_empty() and _runtime.has_method("load_eyecatch_bg"):
 			var bg_res: Dictionary = _runtime.call("load_eyecatch_bg", bg_name)
@@ -1168,17 +1232,21 @@ func play_eyecatch(ec_dict: Dictionary) -> void:
 				if btex != null:
 					_ec_bg_rect.texture = btex
 					_ec_bg_rect.position = Vector2.ZERO
-					_ec_bg_rect.size = Vector2(1024.0, 576.0)
+					_ec_bg_rect.size = _ec_canvas_size
 					_ec_bg_rect.visible = true
-		_bind_ec_entry(_ec_ebg0_rect, "ebg0", 0)
-		_bind_ec_entry(_ec_ebg1_rect, "ebg1", 1)
 
-		# 2. 日期与时间数字（严格对齐 eyecatch02.fes #START）
+		# img_bgi[0] = entry 0；img_bgi[1] 按原盘 ID.0=1 / ID.1=2 对应 bg_overlay_id (0 -> 1, 1 -> 2)
+		_bind_ec_entry(_ec_ebg0_rect, "ebg0", 0)
+		var bg_ov := int(ec_dict.get("bg_overlay_id", 1))
+		_ec_bgi1_entry = 1 if bg_ov == 0 else 2
+		_bind_ec_entry(_ec_ebg1_rect, "ebg1", _ec_bgi1_entry)
+
 		var d_min := _split_ec_digits(int(ec_dict.get("minute", 0)), false)
 		var d_hr := _split_ec_digits(int(ec_dict.get("hour", 0)), false)
 		var d_day := _split_ec_digits(int(ec_dict.get("day", 0)), false)
 		var d_mon := _split_ec_digits(int(ec_dict.get("month", 0)), false)
-		var d_yr := _split_ec_digits(int(ec_dict.get("year", 0)), true)
+		var y_disp := int(ec_dict.get("year_display", abs(int(ec_dict.get("year", 0)))))
+		var d_yr := _split_ec_year_g3(y_disp)
 		_bind_ec_entry(_ec_digit_rects["min0"], "min0", 100 + d_min[0])
 		_bind_ec_entry(_ec_digit_rects["min1"], "min1", 200 + d_min[1])
 		_bind_ec_entry(_ec_digit_rects["hr0"], "hr0", 300 + d_hr[0])
@@ -1190,7 +1258,7 @@ func play_eyecatch(ec_dict: Dictionary) -> void:
 		_bind_ec_entry(_ec_digit_rects["year0"], "year0", 900 + d_yr[0])
 		_bind_ec_entry(_ec_digit_rects["year1"], "year1", 950 + d_yr[1])
 
-		# 3. 地点文字（1000 + place_id，完整覆盖 UPDATE01.INT/eyecatch.hg3 全部 33 个地点 1000..1032）
+		# 地点文字（1000..1067 共 68 处）与波纹底板 1106
 		var pid := maxi(int(ec_dict.get("place_id", 0)), 0)
 		_bind_ec_entry(_ec_place_rect, "place", 1000 + pid)
 		_bind_ec_entry(_ec_hamonbg_rect, "hamonbg", 1106)
@@ -1208,32 +1276,89 @@ func play_eyecatch(ec_dict: Dictionary) -> void:
 		_ec_pl3.modulate = Color(1.0, 1.0, 1.0, 0.0)
 		_ec_card_rect.visible = false
 	else:
-		# eyecatch / eyecatch_no_se：随机卡片 0..5 + 可选 se906；若封包仅含部分卡片 ID（如 G1 仅含 0/1）则自动安全回退防黑屏
-		var cidx := clampi(int(ec_dict.get("card_index", 0)), 0, 5)
-		if not _bind_ec_entry(_ec_card_rect, "card", cidx):
-			if cidx != 0:
-				_bind_ec_entry(_ec_card_rect, "card", 0)
-		var bg_name := str(ec_dict.get("bg_name", "")).strip_edges()
-		if not bg_name.is_empty() and _runtime.has_method("load_eyecatch_bg"):
-			var bg_res: Dictionary = _runtime.call("load_eyecatch_bg", bg_name)
-			if bool(bg_res.get("ok", false)):
-				var btex: Texture2D = bg_res.get("texture", null)
-				if btex != null:
-					_ec_bg_rect.texture = btex
-					_ec_bg_rect.position = Vector2.ZERO
-					_ec_bg_rect.size = Vector2(1024.0, 576.0)
-					_ec_bg_rect.visible = true
-					_ec_pl0.visible = true
-					_ec_pl0.modulate = Color(1.0, 1.0, 1.0, 0.0)
+		# 第一/二部 576p `eyecatch.hg3`（保持既有逻辑 100% 零退化）
+		_ec_asset_name = "eyecatch"
+		_ec_hamon_max_frame = 25
+		_ec_bgi1_entry = 1
+		_apply_ec_stage_canvas(1024.0, 576.0)
+		_ec_pl3.pivot_offset = Vector2(512.0, 0.0)
+
+		if _ec_kind == "eyecatch02":
+			# 1. 背景 $str50 + e_bg[0]
+			var bg_name := str(ec_dict.get("bg_name", "")).strip_edges()
+			if not bg_name.is_empty() and _runtime.has_method("load_eyecatch_bg"):
+				var bg_res: Dictionary = _runtime.call("load_eyecatch_bg", bg_name)
+				if bool(bg_res.get("ok", false)):
+					var btex: Texture2D = bg_res.get("texture", null)
+					if btex != null:
+						_ec_bg_rect.texture = btex
+						_ec_bg_rect.position = Vector2.ZERO
+						_ec_bg_rect.size = _ec_canvas_size
+						_ec_bg_rect.visible = true
+			_bind_ec_entry(_ec_ebg0_rect, "ebg0", 0)
+			_bind_ec_entry(_ec_ebg1_rect, "ebg1", 1)
+
+			# 2. 日期与时间数字（严格对齐 eyecatch02.fes #START）
+			var d_min := _split_ec_digits(int(ec_dict.get("minute", 0)), false)
+			var d_hr := _split_ec_digits(int(ec_dict.get("hour", 0)), false)
+			var d_day := _split_ec_digits(int(ec_dict.get("day", 0)), false)
+			var d_mon := _split_ec_digits(int(ec_dict.get("month", 0)), false)
+			var d_yr := _split_ec_digits(int(ec_dict.get("year", 0)), true)
+			_bind_ec_entry(_ec_digit_rects["min0"], "min0", 100 + d_min[0])
+			_bind_ec_entry(_ec_digit_rects["min1"], "min1", 200 + d_min[1])
+			_bind_ec_entry(_ec_digit_rects["hr0"], "hr0", 300 + d_hr[0])
+			_bind_ec_entry(_ec_digit_rects["hr1"], "hr1", 400 + d_hr[1])
+			_bind_ec_entry(_ec_digit_rects["day0"], "day0", 500 + d_day[0])
+			_bind_ec_entry(_ec_digit_rects["day1"], "day1", 600 + d_day[1])
+			_bind_ec_entry(_ec_digit_rects["mon0"], "mon0", 700 + d_mon[0])
+			_bind_ec_entry(_ec_digit_rects["mon1"], "mon1", 800 + d_mon[1])
+			_bind_ec_entry(_ec_digit_rects["year0"], "year0", 900 + d_yr[0])
+			_bind_ec_entry(_ec_digit_rects["year1"], "year1", 950 + d_yr[1])
+
+			# 3. 地点文字（1000 + place_id，完整覆盖 UPDATE01.INT/eyecatch.hg3 全部 33 个地点 1000..1032）
+			var pid := maxi(int(ec_dict.get("place_id", 0)), 0)
+			_bind_ec_entry(_ec_place_rect, "place", 1000 + pid)
+			_bind_ec_entry(_ec_hamonbg_rect, "hamonbg", 1106)
+			_ec_hamonbg_rect.visible = false
+
+			_ec_pl0.visible = true
+			_ec_pl0.modulate = Color(1.0, 1.0, 1.0, 0.0)
+			_ec_pl1.visible = false
+			_ec_pl1.scale = Vector2(0.0, 1.0)
+			_ec_pl1.modulate = Color(1.0, 1.0, 1.0, 0.0)
+			_ec_pl2.visible = true
+			_ec_pl2.modulate = Color(1.0, 1.0, 1.0, 1.0)
+			_ec_pl3.visible = false
+			_ec_pl3.scale = Vector2(0.1, 1.0)
+			_ec_pl3.modulate = Color(1.0, 1.0, 1.0, 0.0)
+			_ec_card_rect.visible = false
 		else:
-			_ec_pl0.visible = false
-		_ec_card_rect.modulate = Color(1.0, 1.0, 1.0, 0.0)
-		_ec_pl1.visible = false
-		_ec_pl2.visible = false
-		_ec_pl3.visible = false
-		var se_name := str(ec_dict.get("se_name", "")).strip_edges()
-		if not se_name.is_empty() and _audio_mgr != null and _audio_mgr.has_method("apply_audio_deltas"):
-			_audio_mgr.call("apply_audio_deltas", [{"op": "play_se", "slot": 0, "name": se_name, "looping": false, "volume": 1.0, "fade_ms": 0}])
+			# eyecatch / eyecatch_no_se：随机卡片 0..5 + 可选 se906；若封包仅含部分卡片 ID（如 G1 仅含 0/1）则自动安全回退防黑屏
+			var cidx := clampi(int(ec_dict.get("card_index", 0)), 0, 5)
+			if not _bind_ec_entry(_ec_card_rect, "card", cidx):
+				if cidx != 0:
+					_bind_ec_entry(_ec_card_rect, "card", 0)
+			var bg_name := str(ec_dict.get("bg_name", "")).strip_edges()
+			if not bg_name.is_empty() and _runtime.has_method("load_eyecatch_bg"):
+				var bg_res: Dictionary = _runtime.call("load_eyecatch_bg", bg_name)
+				if bool(bg_res.get("ok", false)):
+					var btex: Texture2D = bg_res.get("texture", null)
+					if btex != null:
+						_ec_bg_rect.texture = btex
+						_ec_bg_rect.position = Vector2.ZERO
+						_ec_bg_rect.size = _ec_canvas_size
+						_ec_bg_rect.visible = true
+						_ec_pl0.visible = true
+						_ec_pl0.modulate = Color(1.0, 1.0, 1.0, 0.0)
+			else:
+				_ec_pl0.visible = false
+			_ec_card_rect.modulate = Color(1.0, 1.0, 1.0, 0.0)
+			_ec_pl1.visible = false
+			_ec_pl2.visible = false
+			_ec_pl3.visible = false
+			var se_name := str(ec_dict.get("se_name", "")).strip_edges()
+			if not se_name.is_empty() and _audio_mgr != null and _audio_mgr.has_method("apply_audio_deltas"):
+				_audio_mgr.call("apply_audio_deltas", [{"op": "play_se", "slot": 0, "name": se_name, "looping": false, "volume": 1.0, "fade_ms": 0}])
 
 	_ec_overlay.visible = true
 	_ec_active = true
@@ -1246,7 +1371,7 @@ func _process(delta: float) -> void:
 	if not _ec_active:
 		return
 	_ec_elapsed += delta
-	if _ec_kind == "eyecatch02":
+	if _ec_style == "grisaia3" or _ec_kind == "eyecatch02":
 		_step_eyecatch02()
 	else:
 		_step_eyecatch_card()
@@ -1257,10 +1382,10 @@ func _step_eyecatch02() -> void:
 	if not _ec_fadeout_started:
 		_ec_pl0.modulate.a = clampf(_ec_elapsed / 0.417, 0.0, 1.0)
 
-	# 2. 26 帧波纹 hamon（每 2 帧 = 0.0333s 步进一帧，0..25）
+	# 2. 白色圆弧波纹 hamon（每 2 帧 = 0.0333s 步进一帧；G1/G2 0..25 共 26 帧，G3 0..24 共 25 帧）
 	if _ec_elapsed >= 0.017 and not _ec_fadeout_started:
 		var target_frame := int(floor((_ec_elapsed - 0.017) / 0.033333))
-		if target_frame <= 25:
+		if target_frame <= _ec_hamon_max_frame:
 			if target_frame != _ec_hamon_frame:
 				_ec_hamon_frame = target_frame
 				_bind_ec_entry(_ec_hamon_rect, "hamon", 1100 + _ec_hamon_frame)
@@ -1272,7 +1397,7 @@ func _step_eyecatch02() -> void:
 					_ec_hamonbg_rect.visible = true
 					_ec_pl3.visible = true
 		else:
-			# 26 帧波纹完毕后保留短暂定格，随后 60 帧 (1.0s) 整体淡出（#END）
+			# 波纹完毕后保留短暂定格，随后 60 帧 (1.0s) 整体淡出（#END）
 			if _ec_elapsed >= 1.25:
 				_ec_fadeout_started = true
 				_ec_fadeout_start_t = _ec_elapsed
@@ -1404,10 +1529,21 @@ func is_eyecatch_active() -> bool:
 	return _ec_active
 
 
+func get_last_eyecatch_style() -> String:
+	return _ec_last_style
+
+
 func get_eyecatch_debug_state() -> Dictionary:
 	return {
 		"active": _ec_active,
+		"style": _ec_style,
+		"last_style": _ec_last_style,
 		"kind": _ec_kind,
+		"asset_name": _ec_asset_name,
+		"canvas_size": _ec_canvas_size,
+		"stage_scale": _ec_stage.scale if _ec_stage != null else Vector2.ONE,
+		"bgi1_entry": _ec_bgi1_entry,
+		"hamon_max_frame": _ec_hamon_max_frame,
 		"elapsed": _ec_elapsed,
 		"hamon_frame": _ec_hamon_frame,
 		"datedisp_started": _ec_datedisp_started,

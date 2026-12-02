@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "game_id": "grisaia3",
+  "entries": [
+    {
+      "script_name": "aft_002.cst",
+      "entry_index": 120,
+      "entry_kind": 32,
+      "orig_crc16": 52425,
+      "orig_text": "多数的人只是一边发出「啊ー…」と这样的声音一边睁只眼闭只眼看着、但因为我姐姐一姫太过认真地在教她、所以就没能蒙混过关。",
+      "translated_text": "多数的人只是一边发出「啊ー…」这样的声音一边睁只眼闭只眼看着、但因为我姐姐一姫太过认真地在教她、所以就没能蒙混过关。"
+    },
+    {
+      "script_name": "aft_004.cst",
+      "entry_index": 1943,
+      "entry_kind": 32,
+      "orig_crc16": 51549,
+      "orig_text": "「不是、我可是好好作了措施？　莳菜は？」",
+      "translated_text": "「不是、我可是好好作了措施？　莳菜呢？」"
+    },
+    {
+      "script_name": "aft_ama.cst",
+      "entry_index": 184,
+      "entry_kind": 32,
+      "orig_crc16": 14251,
+      "orig_text": "「啊ー…但是在还没湿的时候就插进去的话会痛哦、果然还是？　嗯ー、そ那个有点辛苦啊…」",
+      "translated_text": "「啊ー…但是在还没湿的时候就插进去的话会痛哦、果然还是？　嗯ー、那个有点辛苦啊…」"
+    },
+    {
+      "script_name": "aft_ama.cst",
+      "entry_index": 834,
+      "entry_kind": 32,
+      "orig_crc16": 44870,
+      "orig_text": "「我在想雄二の精液哪怕一点点都要弄到嘴里…」",
+      "translated_text": "「我在想雄二的精液哪怕一点点都要弄到嘴里…」"
+    },
+    {
+      "script_name": "aft_yum.cst",
+      "entry_index": 371,
+      "entry_kind": 32,
+      "orig_crc16": 63426,
+      "orig_text": "\\fl「ペ○＊▲×☆■っっっ！？？」\\fn",
+      "translated_text": "\\fl「噗○＊▲×☆■唔唔唔！？？」\\fn"
+    },
+    {
+      "script_name": "aft_yum.cst",
+      "entry_index": 2704,
+      "entry_kind": 32,
+      "orig_crc16": 10892,
+      "orig_text": "「貴方平気で女に嘘吐くし！　やっぱり信用出来ない！　誓約書を作るからそれにサインと実印を捺しなさい！」",
+      "translated_text": "「你老是面不改色地骗女人！　果然还是信不过你！　我现在就写份誓约书，你在上面签字并盖上实印！」"
+    },
+    {
+      "script_name": "aft_yum.cst",
+      "entry_index": 2707,
+      "entry_kind": 32,
+      "orig_crc16": 45256,
+      "orig_text": "「全然信用されてないな俺！！」",
+      "translated_text": "「我完全不被信任啊！！」"
+    },
+    {
+      "script_name": "bla_001b.cst",
+      "entry_index": 98,
+      "entry_kind": 32,
+      "orig_crc16": 13905,
+      "orig_text": "如果跟别人提起的话、可能会觉得无非就是个苹果有什么好小题大做的、但毕竟在此之前雄二は从来没有吃过苹果这种东西。",
+      "translated_text": "如果跟别人提起的话、可能会觉得无非就是个苹果有什么好小题大做的、但毕竟在此之前雄二从来没有吃过苹果这种东西。"
+    },
+    {
+      "script_name": "bla_002a.cst",
+      "entry_index": 1713,
+      "entry_kind": 32,
+      "orig_crc16": 42527,
+      "orig_text": "深感自己的情报收集能力有限的由美子は、被迫转换研究的方向。",
+      "translated_text": "深感自己的情报收集能力有限的由美子、被迫转换研究的方向。"
+    },
+    {
+      "script_name": "bla_002b.cst",
+      "entry_index": 1947,
+      "entry_kind": 32,
+      "orig_crc16": 54915,
+      "orig_text": "『那么希望你做的事就是、以“我”を为诱饵的恐怖分子歼灭作战』",
+      "translated_text": "『那么希望你做的事就是、以“我”为诱饵的恐怖分子歼灭作战』"
+    },
+    {
+      "script_name": "bla_002b.cst",
+      "entry_index": 1963,
+      "entry_kind": 32,
+      "orig_crc16": 28377,
+      "orig_text": "『就是不管奥斯洛答不答应２０％的条件、都将你送到奥斯洛的手下、暗杀奥斯洛を的计划、怎么样？』",
+      "translated_text": "『就是不管奥斯洛答不答应２０％的条件、都将你送到奥斯洛的手下、暗杀奥斯洛的计划、怎么样？』"
+    },
+    {
+      "script_name": "bla_002c.cst",
+      "entry_index": 253,
+      "entry_kind": 32,
+      "orig_crc16": 14945,
+      "orig_text": "突然觉得不安的由美子は、再一次环视人员稀少的站台。",
+      "translated_text": "突然觉得不安的由美子、再一次环视人员稀少的站台。"
+    },
+    {
+      "script_name": "bla_010.cst",
+      "entry_index": 902,
+      "entry_kind": 32,
+      "orig_crc16": 40428,
+      "orig_text": "看着天花板的『我』的眼睛，の目は、感受某种情形，自然地动着。",
+      "translated_text": "看着天花板的『我』的眼睛，感受着某种情形，自然地动着。"
+    },
+    {
+      "script_name": "bla_017f.cst",
+      "entry_index": 1643,
+      "entry_kind": 32,
+      "orig_crc16": 59555,
+      "orig_text": "卷尺と水平器计算出的桌子的角度、现在也失去了意义。剩下的、只能靠精致的道具和下平兵酱的帮忙了。",
+      "translated_text": "卷尺和水平器计算出的桌子的角度、现在也失去了意义。剩下的、只能靠精致的道具和下平兵酱的帮忙了。"
+    },
+    {
+      "script_name": "bla_017f.cst",
+      "entry_index": 1693,
+      "entry_kind": 32,
+      "orig_crc16": 24792,
+      "orig_text": "──用意された弾丸は６発。",
+      "translated_text": "──准备好的子弹有６发。"
+    },
+    {
+      "script_name": "bla_017f.cst",
+      "entry_index": 2195,
+      "entry_kind": 32,
+      "orig_crc16": 27901,
+      "orig_text": "小岭幸は掀起女仆装，垂头冲进白岩蔓延的交叉口。",
+      "translated_text": "小岭幸掀起女仆装，垂头冲进白岩蔓延的交叉口。"
+    },
+    {
+      "script_name": "bla_017g.cst",
+      "entry_index": 542,
+      "entry_kind": 32,
+      "orig_crc16": 15005,
+      "orig_text": "「了解！　小幸！　我停在マキナ、你赶紧去把莳菜带上来！」",
+      "translated_text": "「了解！　小幸！　我停在莳菜旁边、你赶紧去把莳菜带上来！」"
+    },
+    {
+      "script_name": "bla_017g.cst",
+      "entry_index": 1335,
+      "entry_kind": 32,
+      "orig_crc16": 48872,
+      "orig_text": "“あぁ、やってしまった…”",
+      "translated_text": "“啊啊，搞砸了……”"
+    },
+    {
+      "script_name": "bla_017g.cst",
+      "entry_index": 2751,
+      "entry_kind": 32,
+      "orig_crc16": 13030,
+      "orig_text": "「之前我在扮护林员的时候肩膀就脱臼过，哥哥帮我接上的？ 那时候，学会了メルギブ式，大概能行？」",
+      "translated_text": "「之前我在扮护林员的时候肩膀就脱臼过，哥哥帮我接上的？ 那时候，学会了梅尔·吉布森式复位法，大概能行？」"
+    },
+    {
+      "script_name": "bla_018h.cst",
+      "entry_index": 475,
+      "entry_kind": 32,
+      "orig_crc16": 8082,
+      "orig_text": "『…关于你依赖的事…即便是我、奥斯洛的根据地…塔尔塔罗斯島にまでは救助を向かわせられないわ…』",
+      "translated_text": "『…关于你委托的事…即便是我、也没办法派救援去奥斯洛的根据地…塔尔塔罗斯岛啊…』"
+    },
+    {
+      "script_name": "bla_018j.cst",
+      "entry_index": 907,
+      "entry_kind": 32,
+      "orig_crc16": 46050,
+      "orig_text": "「什么塔纳タナ子啊！」",
+      "translated_text": "「什么塔纳子啊！」"
+    },
+    {
+      "script_name": "dav_001.cst",
+      "entry_index": 958,
+      "entry_kind": 32,
+      "orig_crc16": 18376,
+      "orig_text": "我的视线稍微向下移、落在ＪＢ压在我的身上变了形的の大胸上。",
+      "translated_text": "我的视线稍微向下移、落在ＪＢ压在我的身上变了形的大胸上。"
+    },
+    {
+      "script_name": "dav_001.cst",
+      "entry_index": 1414,
+      "entry_kind": 32,
+      "orig_crc16": 7991,
+      "orig_text": "何やってるんだろうな、俺達は…。",
+      "translated_text": "我们到底在做些什么啊……。"
+    },
+    {
+      "script_name": "dav_003.cst",
+      "entry_index": 571,
+      "entry_kind": 32,
+      "orig_crc16": 54843,
+      "orig_text": "これは…激しい“しごき”が待っていそうだ…。",
+      "translated_text": "看来……一场激烈的“特训”正在等着我呢……。"
+    },
+    {
+      "script_name": "dav_007.cst",
+      "entry_index": 1569,
+      "entry_kind": 32,
+      "orig_crc16": 134,
+      "orig_text": "「是为了让千鹤を更加舒服哦」",
+      "translated_text": "「是为了让千鹤更加舒服哦」"
+    },
+    {
+      "script_name": "dav_007.cst",
+      "entry_index": 1877,
+      "entry_kind": 32,
+      "orig_crc16": 9344,
+      "orig_text": "俺はそれ以上は進まず、半分ほど入啊たところで止ま啊た。",
+      "translated_text": "我没有再继续深入，在插进大约一半的地方停了下来。"
+    },
+    {
+      "script_name": "dav_008.cst",
+      "entry_index": 508,
+      "entry_kind": 32,
+      "orig_crc16": 52707,
+      "orig_text": "这是雄二の…儿子的鸡鸡。",
+      "translated_text": "这是雄二的…儿子的鸡鸡。"
+    },
+    {
+      "script_name": "dav_008.cst",
+      "entry_index": 601,
+      "entry_kind": 32,
+      "orig_crc16": 53066,
+      "orig_text": "その反応を、姿を見るたび、背筋が震えるほど興奮する。",
+      "translated_text": "每当看到那副反应和姿态，我就兴奋得脊背发颤。"
+    },
+    {
+      "script_name": "dav_008.cst",
+      "entry_index": 605,
+      "entry_kind": 32,
+      "orig_crc16": 36268,
+      "orig_text": "不对、在需求雄二を的阶段并没有理性的桎梏…。",
+      "translated_text": "不对、在需求雄二的阶段并没有理性的桎梏…。"
+    },
+    {
+      "script_name": "pro_010.cst",
+      "entry_index": 4174,
+      "entry_kind": 32,
+      "orig_crc16": 47378,
+      "orig_text": "「一緒に封入されていた納品書には、通常用のインターメディエイト、運動用のアクティブ、夏季略装のトロピカル、冬季寒冷地仕様のヘビーゾーンに…」",
+      "translated_text": "「一同封在里面的出货单上写着：日常用的中间型、运动用的活跃型、夏季简装的热带型、冬季高寒规格的极寒型……」"
+    },
+    {
+      "script_name": "pro_010.cst",
+      "entry_index": 4178,
+      "entry_kind": 32,
+      "orig_crc16": 32146,
+      "orig_text": "「暴徒鎮圧用のアサルト、医療従事用の白いメイド服のメディック、冠婚葬祭及び慰霊式典参加用のコンサバティブ…と、書いてありますね…」",
+      "translated_text": "「防暴镇压用的突击型、医护专用的白色女仆装医疗型、红白喜事及慰灵典礼专用的保守型……上面是这么写的呢……」"
+    },
+    {
+      "script_name": "pro_010.cst",
+      "entry_index": 4214,
+      "entry_kind": 32,
+      "orig_crc16": 25594,
+      "orig_text": "「確か、アヴィラックスっていう会社」",
+      "translated_text": "「好像是一家叫阿维拉克丝的公司」"
+    }
+  ]
+}

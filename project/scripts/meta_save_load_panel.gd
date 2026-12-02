@@ -21,9 +21,40 @@ const VISIBLE_TAB_SLOTS := 12 # 单行最多展示 10 常规页 + QL + Auto，�
 const NORMAL_TABS_PER_GROUP := 10
 const CARDS_PER_PAGE := 8
 
+# 独立 576p / 720p 排版配置（纯由 GameProfile 逻辑分辨率驱动，严禁退化 G1/G2 576p 排版）
+const LAYOUT_PRESET_576P := {
+	"w": 1024.0, "h": 576.0,
+	"top_h": 44.0, "title_pos": Vector2(22.0, 6.0), "title_sz": Vector2(360.0, 32.0), "title_font": 22,
+	"hint_pos": Vector2(400.0, 10.0), "hint_sz": Vector2(600.0, 26.0), "hint_font": 14,
+	"tab_pos": Vector2(20.0, 52.0), "tab_sz": Vector2(984.0, 34.0), "tab_sep": 6, "group_w": 92.0, "tab_w": 64.0, "tab_w_grouped": 62.0, "tab_h": 32.0, "tab_font": 14,
+	"grid_pos": Vector2(20.0, 96.0), "grid_sz": Vector2(984.0, 412.0),
+	"card_w": 482.0, "card_h": 96.0, "gap_x": 20.0, "gap_y": 8.0,
+	"thumb_pos": Vector2(6.0, 3.0), "thumb_sz": Vector2(160.0, 90.0),
+	"text_x": 174.0, "header_w": 256.0, "body_w": 298.0, "header_y": 6.0, "chap_y": 28.0, "prev_y": 50.0, "prev_h": 40.0,
+	"header_font": 13, "chap_font": 14, "prev_font": 12,
+	"del_pos": Vector2(442.0, 5.0), "del_sz": Vector2(34.0, 24.0),
+	"bot_y": 520.0, "bot_h": 56.0, "bot_btn_y": 10.0, "bot_btn_h": 36.0, "bot_font": 15,
+	"all_del_x": 24.0, "all_del_w": 190.0, "back_x": 534.0, "title_x": 690.0, "end_x": 846.0, "nav_w": 140.0, "end_w": 154.0,
+}
+const LAYOUT_PRESET_720P := {
+	"w": 1280.0, "h": 720.0,
+	"top_h": 54.0, "title_pos": Vector2(28.0, 9.0), "title_sz": Vector2(420.0, 36.0), "title_font": 26,
+	"hint_pos": Vector2(470.0, 14.0), "hint_sz": Vector2(782.0, 28.0), "hint_font": 16,
+	"tab_pos": Vector2(24.0, 64.0), "tab_sz": Vector2(1232.0, 40.0), "tab_sep": 8, "group_w": 112.0, "tab_w": 84.0, "tab_w_grouped": 82.0, "tab_h": 38.0, "tab_font": 16,
+	"grid_pos": Vector2(24.0, 114.0), "grid_sz": Vector2(1232.0, 528.0),
+	"card_w": 604.0, "card_h": 123.0, "gap_x": 24.0, "gap_y": 12.0,
+	"thumb_pos": Vector2(6.0, 3.0), "thumb_sz": Vector2(208.0, 117.0),
+	"text_x": 226.0, "header_w": 324.0, "body_w": 366.0, "header_y": 8.0, "chap_y": 36.0, "prev_y": 66.0, "prev_h": 50.0,
+	"header_font": 15, "chap_font": 17, "prev_font": 14,
+	"del_pos": Vector2(556.0, 7.0), "del_sz": Vector2(40.0, 28.0),
+	"bot_y": 652.0, "bot_h": 68.0, "bot_btn_y": 12.0, "bot_btn_h": 44.0, "bot_font": 17,
+	"all_del_x": 28.0, "all_del_w": 226.0, "back_x": 706.0, "title_x": 888.0, "end_x": 1070.0, "nav_w": 168.0, "end_w": 182.0,
+}
+
 var _runtime: Node = null
 var _audio_mgr: Node = null
 var _font: Font = null
+var _is_720p_layout: bool = false
 
 var _mode: String = "save" # "save" | "load"
 var _from_title: bool = false
@@ -36,6 +67,10 @@ var _page_group: int = 0 # 0: 01~10, 1: 11~20
 var _visible_tab_names: PackedStringArray = PackedStringArray()
 var _current_page_items: Array = []
 
+var _top_bar: ColorRect = null
+var _tab_bar: HBoxContainer = null
+var _cards_grid: Control = null
+var _bottom_bar: ColorRect = null
 var _title_label: Label = null
 var _hint_label: Label = null
 var _page_group_btn: Button = null
@@ -111,13 +146,14 @@ func _build_ui() -> void:
 	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 	# 顶部标题栏
-	var top_bar := ColorRect.new()
-	top_bar.name = "TopBar"
-	top_bar.position = Vector2(0.0, 0.0)
-	top_bar.size = Vector2(1024.0, 44.0)
-	top_bar.color = Color(0.08, 0.11, 0.18, 0.96)
-	top_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	add_child(top_bar)
+	_top_bar = ColorRect.new()
+	_top_bar.name = "TopBar"
+	_top_bar.position = Vector2(0.0, 0.0)
+	_top_bar.size = Vector2(1024.0, 44.0)
+	_top_bar.color = Color(0.08, 0.11, 0.18, 0.96)
+	_top_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_top_bar)
+	var top_bar := _top_bar
 
 	_title_label = Label.new()
 	_title_label.name = "ModeTitle"
@@ -144,14 +180,15 @@ func _build_ui() -> void:
 	_hint_label.add_theme_color_override("font_color", Color(0.76, 0.84, 0.96, 0.95))
 	top_bar.add_child(_hint_label)
 
-	# 页签栏（预分配 1 个切页组按钮 + 12 个固定页签槽：G1 显示 11 槽，G2 启用 01~10 / 11~20 切页组 + QL + Auto，绝不溢屏）
-	var tab_bar := HBoxContainer.new()
-	tab_bar.name = "TabBar"
-	tab_bar.position = Vector2(20.0, 52.0)
-	tab_bar.size = Vector2(984.0, 34.0)
-	tab_bar.add_theme_constant_override("separation", 6)
-	tab_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	add_child(tab_bar)
+	# 页签栏（预分配 1 个切页组按钮 + 12 个固定页签槽：G1 显示 11 槽，G2/G3 启用 01~10 / 11~20 切页组 + QL + Auto，绝不溢屏）
+	_tab_bar = HBoxContainer.new()
+	_tab_bar.name = "TabBar"
+	_tab_bar.position = Vector2(20.0, 52.0)
+	_tab_bar.size = Vector2(984.0, 34.0)
+	_tab_bar.add_theme_constant_override("separation", 6)
+	_tab_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_tab_bar)
+	var tab_bar := _tab_bar
 
 	_page_group_btn = _make_font_btn("SavePageGroupBtn", "01~10 ⇄", 13)
 	_page_group_btn.custom_minimum_size = Vector2(92.0, 32.0)
@@ -168,12 +205,13 @@ func _build_ui() -> void:
 		_tab_buttons.append(tb)
 
 	# 固定 2×4 = 8 张存档卡片网格（严禁实例化 88 张，切页复用）
-	var grid := Control.new()
-	grid.name = "CardsGrid"
-	grid.position = Vector2(20.0, 96.0)
-	grid.size = Vector2(984.0, 412.0)
-	grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	add_child(grid)
+	_cards_grid = Control.new()
+	_cards_grid.name = "CardsGrid"
+	_cards_grid.position = Vector2(20.0, 96.0)
+	_cards_grid.size = Vector2(984.0, 412.0)
+	_cards_grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_cards_grid)
+	var grid := _cards_grid
 
 	var card_w := 482.0
 	var card_h := 96.0
@@ -289,6 +327,7 @@ func _build_ui() -> void:
 
 		_cards.append({
 			"panel": card,
+			"thumb_bg": thumb_bg,
 			"thumb_rect": thumb_rect,
 			"no_data": no_data_lbl,
 			"new_badge": new_badge,
@@ -300,13 +339,14 @@ func _build_ui() -> void:
 		})
 
 	# 底栏：All Delete / Back / Title / GameEnd
-	var bottom := ColorRect.new()
-	bottom.name = "BottomBar"
-	bottom.position = Vector2(0.0, 520.0)
-	bottom.size = Vector2(1024.0, 56.0)
-	bottom.color = Color(0.07, 0.09, 0.15, 0.96)
-	bottom.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	add_child(bottom)
+	_bottom_bar = ColorRect.new()
+	_bottom_bar.name = "BottomBar"
+	_bottom_bar.position = Vector2(0.0, 520.0)
+	_bottom_bar.size = Vector2(1024.0, 56.0)
+	_bottom_bar.color = Color(0.07, 0.09, 0.15, 0.96)
+	_bottom_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_bottom_bar)
+	var bottom := _bottom_bar
 
 	_btn_all_delete = _make_font_btn("AllDeleteBtn", "All Delete (清空存档)", 15)
 	_btn_all_delete.position = Vector2(24.0, 10.0)
@@ -333,9 +373,10 @@ func _build_ui() -> void:
 	bottom.add_child(_btn_game_end)
 
 
-func setup(runtime_node: Node, audio_mgr: Node) -> void:
+func setup(runtime_node: Node, audio_mgr: Node, logical_w: int = 1024, _logical_h: int = 576) -> void:
 	_runtime = runtime_node
 	_audio_mgr = audio_mgr
+	_apply_layout_preset(logical_w >= 1280)
 	if _runtime != null and _runtime.has_method("get_save_tabs"):
 		_tabs = _runtime.call("get_save_tabs")
 	else:
@@ -351,6 +392,90 @@ func setup(runtime_node: Node, audio_mgr: Node) -> void:
 	_use_tab_groups = _tabs.size() > VISIBLE_TAB_SLOTS
 	_page_group = 0
 	_refresh_tab_bar_slots()
+
+
+func _apply_layout_preset(use_720p: bool) -> void:
+	_is_720p_layout = use_720p
+	var p: Dictionary = LAYOUT_PRESET_720P if use_720p else LAYOUT_PRESET_576P
+	var w: float = float(p["w"])
+	if _top_bar != null:
+		_top_bar.size = Vector2(w, float(p["top_h"]))
+	if _title_label != null:
+		_title_label.position = p["title_pos"]
+		_title_label.size = p["title_sz"]
+		_title_label.add_theme_font_size_override("font_size", int(p["title_font"]))
+	if _hint_label != null:
+		_hint_label.position = p["hint_pos"]
+		_hint_label.size = p["hint_sz"]
+		_hint_label.add_theme_font_size_override("font_size", int(p["hint_font"]))
+	if _tab_bar != null:
+		_tab_bar.position = p["tab_pos"]
+		_tab_bar.size = p["tab_sz"]
+		_tab_bar.add_theme_constant_override("separation", int(p["tab_sep"]))
+	if _page_group_btn != null:
+		_page_group_btn.custom_minimum_size = Vector2(float(p["group_w"]), float(p["tab_h"]))
+		_page_group_btn.add_theme_font_size_override("font_size", int(p["tab_font"]) - 1)
+	for tb in _tab_buttons:
+		tb.add_theme_font_size_override("font_size", int(p["tab_font"]))
+	if _cards_grid != null:
+		_cards_grid.position = p["grid_pos"]
+		_cards_grid.size = p["grid_sz"]
+	var card_w := float(p["card_w"])
+	var card_h := float(p["card_h"])
+	var gap_x := float(p["gap_x"])
+	var gap_y := float(p["gap_y"])
+	var thumb_pos: Vector2 = p["thumb_pos"]
+	var thumb_sz: Vector2 = p["thumb_sz"]
+	var tx := float(p["text_x"])
+	for i in range(_cards.size()):
+		var col := i % 2
+		var row := int(i / 2)
+		var c: Dictionary = _cards[i]
+		(c["panel"] as Control).position = Vector2(float(col) * (card_w + gap_x), float(row) * (card_h + gap_y))
+		(c["panel"] as Control).size = Vector2(card_w, card_h)
+		(c["thumb_bg"] as Control).position = thumb_pos
+		(c["thumb_bg"] as Control).size = thumb_sz
+		(c["thumb_rect"] as Control).position = thumb_pos
+		(c["thumb_rect"] as Control).size = thumb_sz
+		(c["no_data"] as Control).position = thumb_pos
+		(c["no_data"] as Control).size = thumb_sz
+		var h_lbl: Label = c["header"]
+		h_lbl.position = Vector2(tx, float(p["header_y"]))
+		h_lbl.size = Vector2(float(p["header_w"]), 26.0 if use_720p else 22.0)
+		h_lbl.add_theme_font_size_override("font_size", int(p["header_font"]))
+		var ch_lbl: Label = c["chapter"]
+		ch_lbl.position = Vector2(tx, float(p["chap_y"]))
+		ch_lbl.size = Vector2(float(p["body_w"]), 26.0 if use_720p else 22.0)
+		ch_lbl.add_theme_font_size_override("font_size", int(p["chap_font"]))
+		var pr_lbl: Label = c["preview"]
+		pr_lbl.position = Vector2(tx, float(p["prev_y"]))
+		pr_lbl.size = Vector2(float(p["body_w"]), float(p["prev_h"]))
+		pr_lbl.add_theme_font_size_override("font_size", int(p["prev_font"]))
+		var d_btn: Button = c["del_btn"]
+		d_btn.position = p["del_pos"]
+		d_btn.size = p["del_sz"]
+	if _bottom_bar != null:
+		_bottom_bar.position = Vector2(0.0, float(p["bot_y"]))
+		_bottom_bar.size = Vector2(w, float(p["bot_h"]))
+	var by := float(p["bot_btn_y"])
+	var bh := float(p["bot_btn_h"])
+	var bfont := int(p["bot_font"])
+	if _btn_all_delete != null:
+		_btn_all_delete.position = Vector2(float(p["all_del_x"]), by)
+		_btn_all_delete.size = Vector2(float(p["all_del_w"]), bh)
+		_btn_all_delete.add_theme_font_size_override("font_size", bfont)
+	if _btn_back != null:
+		_btn_back.position = Vector2(float(p["back_x"]), by)
+		_btn_back.size = Vector2(float(p["nav_w"]), bh)
+		_btn_back.add_theme_font_size_override("font_size", bfont)
+	if _btn_title != null:
+		_btn_title.position = Vector2(float(p["title_x"]), by)
+		_btn_title.size = Vector2(float(p["nav_w"]), bh)
+		_btn_title.add_theme_font_size_override("font_size", bfont)
+	if _btn_game_end != null:
+		_btn_game_end.position = Vector2(float(p["end_x"]), by)
+		_btn_game_end.size = Vector2(float(p["end_w"]), bh)
+		_btn_game_end.add_theme_font_size_override("font_size", bfont)
 
 
 func _refresh_tab_bar_slots() -> void:
@@ -376,11 +501,13 @@ func _refresh_tab_bar_slots() -> void:
 		for t in _tabs:
 			_visible_tab_names.append(t)
 
-	var btn_w := 64.0 if not _use_tab_groups else 62.0
+	var p: Dictionary = LAYOUT_PRESET_720P if _is_720p_layout else LAYOUT_PRESET_576P
+	var btn_w := float(p["tab_w"]) if not _use_tab_groups else float(p["tab_w_grouped"])
+	var btn_h := float(p["tab_h"])
 	for i in range(_tab_buttons.size()):
 		if i < _visible_tab_names.size():
 			_tab_buttons[i].text = str(_visible_tab_names[i])
-			_tab_buttons[i].custom_minimum_size = Vector2(btn_w, 32.0)
+			_tab_buttons[i].custom_minimum_size = Vector2(btn_w, btn_h)
 			_tab_buttons[i].visible = true
 		else:
 			_tab_buttons[i].visible = false
@@ -611,6 +738,7 @@ func get_debug_stats() -> Dictionary:
 		"use_tab_groups": _use_tab_groups,
 		"card_pool_size": _cards.size(),
 		"live_card_textures": live_tex,
+		"is_720p_layout": _is_720p_layout,
 		"runtime_add_child_count": _runtime_add_child_count,
 	}
 

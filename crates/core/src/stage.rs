@@ -23,6 +23,29 @@ use crate::hg3::{Hg3DecodeOptions, Hg3DecodedFrame, Hg3Entry, Hg3Image};
 use crate::profile::GameProfile;
 use crate::vfs::Cs2Vfs;
 
+/// 识别分屏斜线/边框遮罩覆盖图层（如 `str3_planeR`、`half_planeLR`），其本身横跨裁剪接缝，严禁继承父平面 `clip_rect` 遭半截腰斩。
+fn is_split_border_overlay_asset(asset: &str) -> bool {
+    let base = asset
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "half_planelr"
+            | "half_planetb"
+            | "str3_planel"
+            | "str3_planer"
+            | "str3_planec"
+            | "delt_planel"
+            | "delt_planer"
+            | "tri_planel"
+            | "tri_planer"
+            | "tri_planet"
+    )
+}
+
 /// 舞台图层分组（渲染顺序严格从底到顶：`Bg < Eg < Cg < Fg < Pl < Fw`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum LayerGroup {
@@ -228,8 +251,17 @@ pub struct LayerSlotState {
     pub color_mode: ColorMode,
     /// 高斯模糊强度（`blur x y`）。
     pub blur: (i32, i32),
-    /// 关联的位图内嵌视频名（如 `pl 2 video amane_ed.mpg`）。
+    /// 关联的位图内嵌视频名（如 `pl 0 video blam001_fl`）。
     pub video_asset: Option<String>,
+    /// 图层内嵌视频是否处于播放中（由 `pl <n> vcom play` / `vcom stop` 驱动，随存档持久化）。
+    #[serde(default)]
+    pub video_playing: bool,
+    /// 图层内嵌视频是否循环播放（`vcom play -1` 为 `true`，`vcom play 1` 为 `false`，随存档持久化）。
+    #[serde(default)]
+    pub video_loop: bool,
+    /// 可选屏幕逻辑裁剪矩形 `[x, y, w, h]`（用于 G3 `half_planeL/R`、`str3_planeL/R/C` 分屏防穿帮，随父平面继承）。
+    #[serde(default)]
+    pub clip_rect: Option<[f32; 4]>,
     /// 关联的动态坐标 `atsXXXX` 锚点缓存（原始画布坐标，供 `cg <slot> attr` 读取）。
     pub ats_points: BTreeMap<u32, (i32, i32)>,
     /// 绑定的父平面编号（对应 `bg/eg/cg/fg` 第 4 参数 `parent_plane`，`None` 或 `Some(0)` 表示根画布）。
@@ -263,6 +295,9 @@ impl LayerSlotState {
             color_mode: ColorMode::Normal,
             blur: (0, 0),
             video_asset: None,
+            video_playing: false,
+            video_loop: false,
+            clip_rect: None,
             ats_points: BTreeMap::new(),
             parent_plane: None,
             base_x: 0,
@@ -552,8 +587,12 @@ impl DoubleBufferedStage {
     ) -> BTreeMap<LayerKey, LayerSlotState> {
         let mut out = BTreeMap::new();
         for (k, st) in map {
-            // 纯变换载体 Pl（无图像且无纯色矩形）仅作为父平面矩阵源，不下发为空贴图槽位干扰表现层
-            if k.group == LayerGroup::Pl && st.asset.is_empty() && st.solid_rect.is_none() {
+            // 纯变换载体 Pl（无图像、无纯色矩形且无图层视频）仅作为父平面矩阵/裁剪源，不下发为空贴图槽位干扰表现层
+            if k.group == LayerGroup::Pl
+                && st.asset.is_empty()
+                && st.solid_rect.is_none()
+                && st.video_asset.is_none()
+            {
                 continue;
             }
             out.insert(*k, self.compute_effective_slot_in(map, *k, st, clock_ms));
@@ -572,7 +611,7 @@ impl DoubleBufferedStage {
         if key.group != LayerGroup::Pl {
             if let Some(pl_idx) = st.parent_plane {
                 if pl_idx > 0 {
-                    let (px, py, psx, psy, prot, palpha, pvis, pbx, pby) =
+                    let (px, py, psx, psy, prot, palpha, pvis, pbx, pby, pclip) =
                         if let Some(pl_raw) = map.get(&LayerKey::new(LayerGroup::Pl, pl_idx)) {
                             let pl_eff = eval_slot_self_anims(pl_raw, clock_ms);
                             (
@@ -585,10 +624,22 @@ impl DoubleBufferedStage {
                                 pl_eff.visible,
                                 pl_raw.base_x as f32,
                                 pl_raw.base_y as f32,
+                                pl_raw.clip_rect,
                             )
                         } else {
                             let (dx, dy, dbx, dby) = self.plane_default_geometry(pl_idx);
-                            (dx as f32, dy as f32, 1.0, 1.0, 0.0, 255, true, dbx as f32, dby as f32)
+                            (
+                                dx as f32,
+                                dy as f32,
+                                1.0,
+                                1.0,
+                                0.0,
+                                255,
+                                true,
+                                dbx as f32,
+                                dby as f32,
+                                None,
+                            )
                         };
 
                     // 标准 2D 仿射变换链：T(pl_pos) · R(pl_rot) · S(pl_scale) · T(child_local)
@@ -608,6 +659,21 @@ impl DoubleBufferedStage {
                     eff.rot_deg += prot;
                     eff.alpha = (((eff.alpha as u32) * (palpha as u32)) / 255) as u8;
                     eff.visible = eff.visible && pvis;
+                    if eff.clip_rect.is_none() && !is_split_border_overlay_asset(&eff.asset) {
+                        if let Some([cx, cy, cw, ch]) = pclip {
+                            // 将父平面局部裁剪矩形随父平面平移/缩放转换至屏幕逻辑坐标，避免偏置分屏（如 `pl 1 half_planeL 310 288`）穿帮
+                            let x0 = px + (cx - pbx) * psx;
+                            let y0 = py + (cy - pby) * psy;
+                            let x1 = px + (cx + cw - pbx) * psx;
+                            let y1 = py + (cy + ch - pby) * psy;
+                            eff.clip_rect = Some([
+                                x0.min(x1),
+                                y0.min(y1),
+                                (x1 - x0).abs().max(1.0),
+                                (y1 - y0).abs().max(1.0),
+                            ]);
+                        }
+                    }
                 }
             }
         }
@@ -1829,103 +1895,6 @@ pub fn decode_hg3_entry_rgba(
     })
 }
 
-/// 立绘独立眼眨/口型极小子贴片（绝不重合成整张立绘底图）。
-#[derive(Debug, Clone)]
-pub struct SpriteSubPatch {
-    pub patch_name: String,
-    pub local_x: i32,
-    pub local_y: i32,
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
-
-/// 单个立绘槽位可用的极小独立眼眨/口型子贴片集合。
-#[derive(Debug, Clone, Default)]
-pub struct SpriteAnimPatchSet {
-    pub blink_patch: Option<SpriteSubPatch>,
-    pub lip_patches: Vec<SpriteSubPatch>,
-}
-
-/// 为复合立绘（如 `Tama03l,1,1,2,2` 或 `Tama08l,1,1,1,1`）提取极小眼眨/口型独立子贴片，
-/// 返回相对主立绘包围盒 `(parent_bbox_x, parent_bbox_y)` 的局部偏移坐标。
-pub fn decode_sprite_anim_patches(
-    vfs: &Cs2Vfs,
-    asset_spec: &str,
-    parent_bbox_x: i32,
-    parent_bbox_y: i32,
-) -> SpriteAnimPatchSet {
-    let mut set = SpriteAnimPatchSet::default();
-    let spec = asset_spec.trim();
-    if !spec.contains(',') {
-        return set;
-    }
-    let parts: Vec<String> = spec
-        .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .collect();
-    if parts.len() < 4 {
-        return set;
-    }
-    let prefix = &parts[0];
-    let cur_eye = parts.get(3).map(String::as_str).unwrap_or("");
-    let cur_mouth = parts.get(4).map(String::as_str).unwrap_or("");
-
-    // 1. 眼眨极小子贴片：优先挑选与当前表情不同且为常见闭眼/柔和编号的 `_00<c>.hg3`（典型尺寸 ~145×91）
-    let blink_candidates = ["9", "d", "l", "4", "b", "c", "2", "1"];
-    for cand in blink_candidates {
-        if cand == cur_eye {
-            continue;
-        }
-        let path = format!("image/{prefix}_00{cand}.hg3");
-        if let Some(patch) = try_decode_small_patch(vfs, &path, parent_bbox_x, parent_bbox_y, 260, 220) {
-            set.blink_patch = Some(patch);
-            break;
-        }
-    }
-
-    // 2. 口型极小子贴片：优先读取 `_000<c>.hg3`（典型尺寸 ~53×36），最多取 2 帧开口变体
-    let lip_candidates = ["2", "3", "4", "1", "5", "6"];
-    for cand in lip_candidates {
-        if cand == cur_mouth {
-            continue;
-        }
-        let path = format!("image/{prefix}_000{cand}.hg3");
-        if let Some(patch) = try_decode_small_patch(vfs, &path, parent_bbox_x, parent_bbox_y, 180, 140) {
-            set.lip_patches.push(patch);
-            if set.lip_patches.len() >= 2 {
-                break;
-            }
-        }
-    }
-
-    set
-}
-
-fn try_decode_small_patch(
-    vfs: &Cs2Vfs,
-    vfs_path: &str,
-    parent_bbox_x: i32,
-    parent_bbox_y: i32,
-    max_w: u32,
-    max_h: u32,
-) -> Option<SpriteSubPatch> {
-    let bytes = vfs.read_bytes(vfs_path).ok()?;
-    let img = Hg3Image::decode(&bytes).ok()?;
-    let entry = img.entries.into_iter().next()?;
-    let frame = entry.frames.into_iter().next()?;
-    if frame.pixel_w == 0 || frame.pixel_h == 0 || frame.pixel_w > max_w || frame.pixel_h > max_h {
-        return None;
-    }
-    Some(SpriteSubPatch {
-        patch_name: vfs_path.to_string(),
-        local_x: frame.offset_x - parent_bbox_x,
-        local_y: frame.offset_y - parent_bbox_y,
-        width: frame.pixel_w,
-        height: frame.pixel_h,
-        rgba: frame.rgba,
-    })
-}
 
 /// CPU 侧解码 CG 并当场等比缩至 `<= max_w × max_h`（如 `208×117`），立即释放原尺寸 RGBA 缓冲。
 ///

@@ -3,7 +3,7 @@
 //! 严格满足架构红线：
 //! 1. 完整遍历**外层 Entry 链表**（`offset_next` + `entry_id`）与**内层 Tag 链表**（`stdinfo` / `imgXXXX` / `img_jpg` / `img_al` / `atsXXXX` / `cptype` 等）；
 //! 2. 完整实现 Elias-Gamma RLE + 4 分段 2-bit 交错解码 + Zigzag 反映射 + 2D 字节差分恢复 + BGRA→RGBA 与垂直翻转；
-//! 3. 对长宽 `> 2048px` 的超大 CG 在解码期等比降采样至宽 `1920px`（若高超 2048 且宽 ≤ 1920 则按高限制），
+//! 3. 对长宽 `> 2048px` 的超大 CG 在解码期按最长边统一等比降采样至 `max(pixel_w, pixel_h) <= 1920`（严守 iOS 显存红线），
 //!    同时保留原始逻辑坐标（`logical_w/h`, `offset_x/y`, `base_x/y`, `canvas_w/h`）并返回 `pixel_w/h`, `pixel_scale`, `non_lru: true`。
 
 use std::io::Read;
@@ -378,11 +378,8 @@ fn build_decoded_frame(
     let is_oversized = logical_w > OVERSIZED_DIM_THRESHOLD || logical_h > OVERSIZED_DIM_THRESHOLD;
 
     if downsample_oversized && is_oversized {
-        let scale = if logical_w > OVERSIZED_TARGET_WIDTH {
-            OVERSIZED_TARGET_WIDTH as f32 / logical_w as f32
-        } else {
-            OVERSIZED_TARGET_WIDTH as f32 / logical_h as f32
-        };
+        let max_dim = logical_w.max(logical_h).max(1);
+        let scale = OVERSIZED_TARGET_WIDTH as f32 / max_dim as f32;
         let pixel_w = ((logical_w as f32) * scale).round().max(1.0) as u32;
         let pixel_h = ((logical_h as f32) * scale).round().max(1.0) as u32;
         let scaled = downsample_rgba_bilinear(&rgba, logical_w, logical_h, pixel_w, pixel_h);
@@ -465,8 +462,16 @@ fn decode_hg3_rle_img(info: &Hg3StdInfo, body: &[u8]) -> Result<Vec<u8>> {
     };
     let w = info.width as usize;
     let h = info.height as usize;
-    let stride = w * bpp_bytes;
-    let expected_pixels_bytes = stride * h;
+    let stride = w
+        .checked_mul(bpp_bytes)
+        .ok_or_else(|| Cs2Error::InvalidFormat("HG-3 图像行宽溢出".into()))?;
+    let expected_pixels_bytes = stride
+        .checked_mul(h)
+        .ok_or_else(|| Cs2Error::InvalidFormat("HG-3 图像像素字节溢出".into()))?;
+
+    if expected_pixels_bytes == 0 {
+        return Ok(Vec::new());
+    }
 
     if rle_buf.len() < expected_pixels_bytes {
         return Err(Cs2Error::Truncated(format!(
@@ -475,8 +480,16 @@ fn decode_hg3_rle_img(info: &Hg3StdInfo, body: &[u8]) -> Result<Vec<u8>> {
         )));
     }
 
-    // 4 分段 2-bit 交错还原 + Zigzag 反转
-    let mut delta = unpack_delta_sections(&rle_buf[..expected_pixels_bytes]);
+    // CatSystem2 原版 HG-3 编码器对 <1024B 小图会先填充至 1024B 再执行 4 分段 2-bit 交错，
+    // 必须对完整 `&rle_buf` 解包还原后再截断至 `expected_pixels_bytes` 做 2D 差分！
+    let mut delta = unpack_delta_sections(&rle_buf);
+    if delta.len() < expected_pixels_bytes {
+        return Err(Cs2Error::Truncated(format!(
+            "HG-3 4 分段还原字节不足: got={}, expected={expected_pixels_bytes}",
+            delta.len()
+        )));
+    }
+    delta.truncate(expected_pixels_bytes);
 
     // 2D 字节差分恢复（第 0 行水平累加，后续行垂直累加）
     for x in bpp_bytes..stride {
@@ -691,7 +704,7 @@ fn unpack_elias_rle(data: &[u8], cmd: &[u8]) -> Result<Vec<u8>> {
 fn unpack_delta_sections(rle: &[u8]) -> Vec<u8> {
     let total = rle.len();
     let sect = total / 4;
-    let mut out = vec![0u8; total];
+    let mut out = vec![0u8; sect * 4];
 
     let s0 = &rle[0..sect];
     let s1 = &rle[sect..sect * 2];

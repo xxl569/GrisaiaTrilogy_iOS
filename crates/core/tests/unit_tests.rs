@@ -518,7 +518,7 @@ fn test_hg3_two_level_linked_list_and_oversized_cg_logical_coords_contract() {
     assert!(!f0.non_lru);
     assert_eq!(f0.rgba.len(), 64 * 32 * 4);
 
-    // 2. 超大 CG（2560×2880）降采样契约：pixel_w=1920, pixel_h=2160, logical/offset/base 绝对不变, non_lru=true
+    // 2. 超大竖图 CG（2560×2880）降采样契约（T1 红线 max(w,h)<=1920）：pixel_w=1707, pixel_h=1920, logical/offset/base 绝对不变, non_lru=true
     let big_hg3 = build_synthetic_hg3(&[(0, 2560, 2880, 120, -40, 1280, 1440, false)]);
     let big_img = Hg3Image::decode_with_options(&big_hg3, Hg3DecodeOptions::default()).unwrap();
     let bf = &big_img.entries[0].frames[0];
@@ -526,9 +526,9 @@ fn test_hg3_two_level_linked_list_and_oversized_cg_logical_coords_contract() {
     assert_eq!(bf.logical_h, 2880);
     assert_eq!((bf.offset_x, bf.offset_y), (120, -40));
     assert_eq!((bf.base_x, bf.base_y), (1280, 1440));
-    assert_eq!(bf.pixel_w, OVERSIZED_TARGET_WIDTH);
-    assert_eq!(bf.pixel_h, 2160);
-    assert!((bf.pixel_scale - 0.75).abs() < 1e-6);
+    assert_eq!(bf.pixel_w, 1707);
+    assert_eq!(bf.pixel_h, OVERSIZED_TARGET_WIDTH);
+    assert!((bf.pixel_scale - (1920.0 / 2880.0)).abs() < 1e-6);
     assert!(bf.non_lru);
     // 4. 验证非零多通道 RGBA 图像完整 HG-3 编解码往返（防 4 分段 2-bit 字节序/通道反转回归）
     let (w, h) = (4u32, 2u32);

@@ -14,6 +14,8 @@ signal log_requested_signal
 const DEFAULT_G1_ASSETS := "U:/anti/yz/raw_games/果实"
 const DEFAULT_G2_ASSETS := "U:/anti/yz/raw_games/迷宫"
 const DEFAULT_G2_RAW_ASSETS := "U:/anti/yz/raw_games/灰色的迷宫/灰色的迷宫"
+const DEFAULT_G3_ASSETS := "U:/anti/yz/raw_games/乐园"
+const DEFAULT_G3_RAW_ASSETS := "U:/anti/yz/raw_games/灰色的乐园"
 const BYOA_CORE_ARCHIVES := [
 	"image.int",
 	"scene.int",
@@ -62,6 +64,32 @@ const BYOA_G2_PCM_ARCHIVES := [
 const BYOA_G2_EVB_FILE := "Grisaia2_cn.cpk"
 const BYOA_G2_EXPECTED_MOVIES := 8
 
+const BYOA_G3_CORE_ARCHIVES := [
+	"image.lst",
+	"image00.int",
+	"image01.int",
+	"scene.int",
+	"bgm.int",
+	"se.int",
+	"config.int",
+	"fes.int",
+]
+const BYOA_G3_PCM_ARCHIVES := [
+	"pcm_a.int",
+	"pcm_b.int",
+	"pcm_c.int",
+	"pcm_d.int",
+	"pcm_e.int",
+	"pcm_f.int",
+	"pcm_g.int",
+	"pcm_h.int",
+	"pcm_i.int",
+	"pcm_j.int",
+	"pcm_k.int",
+	"pcm_l.int",
+]
+const BYOA_G3_EXPECTED_MOVIES := 17
+
 var runtime: Node = null
 var audio_mgr: AudioManager = null
 var stage_layer: StageLayer = null
@@ -75,12 +103,16 @@ var _last_byoa_report: Dictionary = {}
 var _profile_meta: Dictionary = {}
 var _in_gameplay: bool = false
 var _in_recollection: bool = false
+var _in_dave_sandbox: bool = false
 var _return_to_short_stories: bool = false
 var _extra_movie_playing: bool = false
+var _extra_movie_queue: Array[String] = []
 var _panel_opened_from_title: bool = false
 var _pending_confirm_payload: Dictionary = {}
 var _auto_elapsed_ms: float = 0.0
 var _skip_accum_ms: float = 0.0
+var _ctrl_hold_skip: bool = false
+var _ctrl_prev_skip_mode: bool = false
 var _log_trigger_count: int = 0
 var _cli_opts: Dictionary = {}
 var _runtime_errors: Array[String] = []
@@ -193,6 +225,7 @@ func _wire_signals() -> void:
 	modal_layer.config_panel.open_save_requested.connect(_on_menu_open_save)
 	modal_layer.config_panel.open_load_requested.connect(_on_menu_open_load)
 	modal_layer.config_panel.return_to_extra_requested.connect(exit_recollection_to_extra)
+	modal_layer.config_panel.return_to_dave_requested.connect(exit_dave_to_select)
 	modal_layer.config_panel.preferences_changed.connect(_on_preferences_changed)
 	modal_layer.config_panel.back_requested.connect(_on_meta_back_requested)
 	modal_layer.config_panel.title_requested.connect(_on_meta_to_title_requested)
@@ -214,6 +247,17 @@ func _wire_signals() -> void:
 	modal_layer.short_story_panel.back_requested.connect(_on_short_story_back_to_scenario)
 	modal_layer.short_story_panel.title_requested.connect(_on_scenario_back_to_title)
 	modal_layer.short_story_panel.game_end_requested.connect(_on_scenario_game_end_requested)
+
+	modal_layer.g3_start_select_panel.chapter_selected.connect(_on_g3_start_chapter_selected)
+	modal_layer.g3_start_select_panel.back_requested.connect(_on_scenario_back_to_title)
+	modal_layer.g3_start_select_panel.title_requested.connect(_on_scenario_back_to_title)
+	modal_layer.g3_start_select_panel.game_end_requested.connect(_on_scenario_game_end_requested)
+
+	modal_layer.g3_dave_select_panel.episode_selected.connect(_on_g3_dave_episode_selected)
+	modal_layer.g3_dave_select_panel.prologue_play_requested.connect(_on_g3_dave_prologue_play_requested)
+	modal_layer.g3_dave_select_panel.back_requested.connect(_on_g3_dave_back_to_start_select)
+	modal_layer.g3_dave_select_panel.title_requested.connect(_on_scenario_back_to_title)
+	modal_layer.g3_dave_select_panel.game_end_requested.connect(_on_scenario_game_end_requested)
 
 	hud_layer.advance_requested.connect(_on_hud_advance_requested)
 	hud_layer.stop_skip_auto_requested.connect(_on_stop_skip_auto)
@@ -386,14 +430,18 @@ func _file_size_positive(path: String) -> bool:
 	return sz > 0
 
 
-## 校验目录是否包含核心 BYOA 封包（大小写不敏感存在 scene.int 及 image.int 或 image.lst）。
+## 校验目录是否包含核心 BYOA 封包（大小写不敏感存在 scene.int 及 image.int / image.lst / image00.int）。
 func _has_core_byoa_archives(dir_path: String) -> bool:
 	if dir_path.is_empty() or not DirAccess.dir_exists_absolute(dir_path):
 		return false
 	var has_scene := not _find_file_ci(dir_path, "scene.int", true).is_empty()
 	if not has_scene:
 		return false
-	var has_image := (not _find_file_ci(dir_path, "image.int", true).is_empty()) or (not _find_file_ci(dir_path, "image.lst", true).is_empty())
+	var has_image := (
+		(not _find_file_ci(dir_path, "image.int", true).is_empty())
+		or (not _find_file_ci(dir_path, "image.lst", true).is_empty())
+		or (not _find_file_ci(dir_path, "image00.int", true).is_empty())
+	)
 	return has_image
 
 
@@ -417,7 +465,7 @@ func _auto_detect_assets_dir_from_root(user_root: String, profile_id: String, al
 		if not byoa_prof.is_empty():
 			candidates.append(byoa_prof)
 
-	# 2. 作品专属中文短目录（G1: 果实；G2: 迷宫）
+	# 2. 作品专属中文短目录（G1: 果实；G2: 迷宫；G3: 乐园）
 	if profile_id == "grisaia1":
 		var cn_dir := _find_subdir_ci(user_root, "果实")
 		if not cn_dir.is_empty():
@@ -426,13 +474,17 @@ func _auto_detect_assets_dir_from_root(user_root: String, profile_id: String, al
 		var cn_dir2 := _find_subdir_ci(user_root, "迷宫")
 		if not cn_dir2.is_empty():
 			candidates.append(cn_dir2)
+	elif profile_id == "grisaia3":
+		var cn_dir3 := _find_subdir_ci(user_root, "乐园")
+		if not cn_dir3.is_empty():
+			candidates.append(cn_dir3)
 
 	# 3. user://<profile>
 	var prof_dir := _find_subdir_ci(user_root, profile_id)
 	if not prof_dir.is_empty():
 		candidates.append(prof_dir)
 
-	# 4. user:// 根目录（严格校验同时存在 image.int/image.lst 与 scene.int，避免误命中空 Documents/）
+	# 4. user:// 根目录（严格校验同时存在 image.int/image.lst/image00.int 与 scene.int，避免误命中空 Documents/）
 	candidates.append(user_root)
 
 	for cand in candidates:
@@ -448,6 +500,11 @@ func _auto_detect_assets_dir_from_root(user_root: String, profile_id: String, al
 				return DEFAULT_G2_ASSETS
 			if DirAccess.dir_exists_absolute(DEFAULT_G2_RAW_ASSETS) and _has_core_byoa_archives(DEFAULT_G2_RAW_ASSETS):
 				return DEFAULT_G2_RAW_ASSETS
+		if profile_id == "grisaia3":
+			if DirAccess.dir_exists_absolute(DEFAULT_G3_ASSETS) and _has_core_byoa_archives(DEFAULT_G3_ASSETS):
+				return DEFAULT_G3_ASSETS
+			if DirAccess.dir_exists_absolute(DEFAULT_G3_RAW_ASSETS) and _has_core_byoa_archives(DEFAULT_G3_RAW_ASSETS):
+				return DEFAULT_G3_RAW_ASSETS
 	return ""
 
 
@@ -471,6 +528,11 @@ func _count_byoa_hits_in_dir(dir_path: String, profile_id: String) -> int:
 			wanted[str(fn).to_lower()] = true
 		wanted[BYOA_G2_EVB_FILE.to_lower()] = true
 		for pfn in BYOA_G2_PCM_ARCHIVES:
+			wanted[str(pfn).to_lower()] = true
+	elif profile_id == "grisaia3":
+		for fn in BYOA_G3_CORE_ARCHIVES:
+			wanted[str(fn).to_lower()] = true
+		for pfn in BYOA_G3_PCM_ARCHIVES:
 			wanted[str(pfn).to_lower()] = true
 	else:
 		for fn in BYOA_CORE_ARCHIVES:
@@ -520,6 +582,10 @@ func _resolve_byoa_scan_dir_from_root(user_root: String, opts: Dictionary, allow
 		var cn_dir2 := _find_subdir_ci(user_root, "迷宫")
 		if not cn_dir2.is_empty():
 			existing_candidates.append(cn_dir2)
+	elif profile_id == "grisaia3":
+		var cn_dir3 := _find_subdir_ci(user_root, "乐园")
+		if not cn_dir3.is_empty():
+			existing_candidates.append(cn_dir3)
 	var prof_dir := _find_subdir_ci(user_root, profile_id)
 	if not prof_dir.is_empty():
 		existing_candidates.append(prof_dir)
@@ -543,6 +609,10 @@ func _resolve_byoa_scan_dir_from_root(user_root: String, opts: Dictionary, allow
 		var cn_empty2 := _find_subdir_ci(user_root, "迷宫")
 		if not cn_empty2.is_empty():
 			return cn_empty2
+	elif profile_id == "grisaia3":
+		var cn_empty3 := _find_subdir_ci(user_root, "乐园")
+		if not cn_empty3.is_empty():
+			return cn_empty3
 	return existing_candidates[0] if not existing_candidates.is_empty() else user_root
 
 
@@ -645,12 +715,55 @@ func inspect_byoa_assets(opts: Dictionary) -> Dictionary:
 			"missing_files": missing_g2,
 		}
 
+	if profile_id == "grisaia3":
+		var missing_g3: Array[String] = []
+		var found_g3_base := 0
+		for fname in BYOA_G3_CORE_ARCHIVES:
+			if present_lower.has(str(fname).to_lower()):
+				found_g3_base += 1
+			else:
+				missing_g3.append(str(fname))
+		var has_dual_image := present_lower.has("image00.int") and present_lower.has("image01.int")
+		var g3_pcm_expected := BYOA_G3_PCM_ARCHIVES.size()
+		var g3_pcm_found := 0
+		var missing_g3_pcm: Array[String] = []
+		for pfname in BYOA_G3_PCM_ARCHIVES:
+			if present_lower.has(str(pfname).to_lower()):
+				g3_pcm_found += 1
+			else:
+				missing_g3_pcm.append(str(pfname))
+		if missing_g3_pcm.size() == g3_pcm_expected:
+			missing_g3.append("pcm_a..l.int（共缺 %d 卷语音包）" % g3_pcm_expected)
+		else:
+			for mp in missing_g3_pcm:
+				missing_g3.append(mp)
+
+		var ogv_found3 := _count_ogv_in_dir(scan_dir)
+		var g3_found_core := found_g3_base + g3_pcm_found
+		var g3_total_core := BYOA_G3_CORE_ARCHIVES.size() + g3_pcm_expected
+		var g3_ready := (found_g3_base == BYOA_G3_CORE_ARCHIVES.size()) and has_dual_image and (g3_pcm_found == g3_pcm_expected)
+		return {
+			"profile": profile_id,
+			"scanned_dir": scan_dir,
+			"ready": g3_ready,
+			"found_core_count": g3_found_core,
+			"total_core_count": g3_total_core,
+			"pcm_found_count": maxi(g3_pcm_found, pcm_any_count),
+			"pcm_expected_count": g3_pcm_expected,
+			"has_uif": false,
+			"has_evb": false,
+			"has_dual_image": has_dual_image,
+			"ogv_found_count": ogv_found3,
+			"ogv_expected_count": BYOA_G3_EXPECTED_MOVIES,
+			"missing_files": missing_g3,
+		}
+
 	if profile_id != "grisaia1":
 		var has_scene := present_lower.has("scene.int")
-		var has_image := present_lower.has("image.int") or present_lower.has("image.lst")
+		var has_image := present_lower.has("image.int") or present_lower.has("image.lst") or present_lower.has("image00.int")
 		var g_missing: Array[String] = []
 		if not has_image:
-			g_missing.append("image.int / image.lst")
+			g_missing.append("image.int / image.lst / image00.int")
 		if not has_scene:
 			g_missing.append("scene.int")
 		var g_found := (1 if has_image else 0) + (1 if has_scene else 0)
@@ -818,7 +931,7 @@ func initialize_from_options(opts: Dictionary) -> bool:
 	var lw := int(res_dict.get("width", 1024))
 	var lh := int(res_dict.get("height", 576))
 	var win := get_window()
-	if win != null and (lw != 1024 or lh != 576):
+	if win != null and win.content_scale_size != Vector2i(lw, lh):
 		win.content_scale_size = Vector2i(lw, lh)
 
 	_profile_meta = runtime.call("get_profile_metadata") if runtime.has_method("get_profile_metadata") else {}
@@ -826,7 +939,7 @@ func initialize_from_options(opts: Dictionary) -> bool:
 	audio_mgr.setup(runtime)
 	stage_layer.setup(runtime, lw, lh)
 	hud_layer.setup(runtime, lw, lh)
-	choice_movie_layer.setup(runtime, audio_mgr)
+	choice_movie_layer.setup(runtime, audio_mgr, lw, lh)
 	modal_layer.setup(runtime, lw, lh, audio_mgr)
 	hud_layer.apply_preferences()
 
@@ -845,21 +958,35 @@ func start_intro_flow() -> void:
 func enter_title_screen() -> void:
 	_in_gameplay = false
 	_in_recollection = false
+	_in_dave_sandbox = false
 	_return_to_short_stories = false
 	_extra_movie_playing = false
+	_extra_movie_queue.clear()
 	_panel_opened_from_title = false
 	if runtime != null:
 		if bool(runtime.call("is_recollection_mode")):
 			runtime.call("exit_recollection")
+		if runtime.has_method("exit_dave_channel"):
+			var need_dave_cleanup := (
+				(runtime.has_method("is_dave_sandbox_mode") and bool(runtime.call("is_dave_sandbox_mode")))
+				or (
+					bool(_profile_meta.get("has_dave_channel", false))
+					and runtime.has_method("get_global_var")
+					and (int(runtime.call("get_global_var", 999)) != 0 or int(runtime.call("get_global_var", 540)) == 301)
+				)
+			)
+			if need_dave_cleanup:
+				runtime.call("exit_dave_channel")
 		runtime.call("set_skip_mode", false)
 		runtime.call("set_auto_mode", false)
+	stage_layer.clear_all_slots()
+	stage_layer.set_skip_suppress_videos(false)
 	audio_mgr.stop_all()
 	choice_movie_layer.hide_choices()
 	choice_movie_layer.stop_eyecatch_immediately(false)
 	choice_movie_layer.stop_movie_immediately(false)
 	hud_layer.clear_fw_slots()
 	hud_layer.set_hud_enabled(false)
-	stage_layer.clear_all_slots()
 	modal_layer.show_title()
 	# 标题页 BGM Profile 化（G1: bgm01；G2: bgm67）与标题 System Voice
 	audio_mgr.apply_audio_deltas([{"op": "play_bgm", "name": _get_title_bgm(), "volume": 0.9, "fade_ms": 400, "loop_all": true}])
@@ -870,8 +997,10 @@ func start_new_game_flow() -> void:
 	if not _initialized:
 		return
 	_in_recollection = false
+	_in_dave_sandbox = false
 	_return_to_short_stories = false
 	_extra_movie_playing = false
+	_extra_movie_queue.clear()
 	_panel_opened_from_title = false
 	modal_layer.hide_title()
 	modal_layer.hide_jump_confirm()
@@ -880,6 +1009,7 @@ func start_new_game_flow() -> void:
 	choice_movie_layer.stop_eyecatch_immediately(false)
 	hud_layer.clear_fw_slots()
 	stage_layer.clear_all_slots()
+	_on_stop_skip_auto()
 	audio_mgr.stop_all()
 	_in_gameplay = true
 	hud_layer.set_ui_hidden(false)
@@ -893,8 +1023,10 @@ func start_script_directly(script_name: String, return_to_ss: bool = false) -> v
 	if not _initialized:
 		return
 	_in_recollection = false
+	_in_dave_sandbox = false
 	_return_to_short_stories = return_to_ss
 	_extra_movie_playing = false
+	_extra_movie_queue.clear()
 	_panel_opened_from_title = false
 	modal_layer.cancel_intro_silently()
 	modal_layer.hide_title()
@@ -904,6 +1036,7 @@ func start_script_directly(script_name: String, return_to_ss: bool = false) -> v
 	choice_movie_layer.stop_eyecatch_immediately(false)
 	hud_layer.clear_fw_slots()
 	stage_layer.clear_all_slots()
+	_on_stop_skip_auto()
 	audio_mgr.stop_all()
 	_in_gameplay = true
 	hud_layer.set_ui_hidden(false)
@@ -916,7 +1049,13 @@ func start_script_directly(script_name: String, return_to_ss: bool = false) -> v
 func _on_title_action(action_id: String) -> void:
 	match action_id:
 		"new_game":
-			if bool(_profile_meta.get("has_scenario_select", false)):
+			var ss_mode := str(_profile_meta.get("start_select_mode", "g2_scenario" if bool(_profile_meta.get("has_scenario_select", false)) else "none"))
+			if ss_mode == "g3_startselect":
+				audio_mgr.play_sysvoice_event("new_game")
+				_panel_opened_from_title = true
+				modal_layer.hide_title()
+				modal_layer.g3_start_select_panel.open_panel()
+			elif ss_mode == "g2_scenario":
 				audio_mgr.play_sysvoice_event("scenario_select")
 				_panel_opened_from_title = true
 				modal_layer.hide_title()
@@ -965,6 +1104,8 @@ func _save_global_and_quit() -> void:
 	if choice_movie_layer != null:
 		choice_movie_layer.stop_movie_immediately(false)
 		choice_movie_layer.stop_eyecatch_immediately(false)
+	if stage_layer != null:
+		stage_layer.stop_all_stage_videos()
 	if audio_mgr != null:
 		audio_mgr.stop_all()
 	AudioServer.set_bus_mute(0, true)
@@ -1002,10 +1143,106 @@ func _on_short_story_back_to_scenario() -> void:
 
 
 func _on_scenario_back_to_title() -> void:
+	var was_dave_select := modal_layer.g3_dave_select_panel != null and modal_layer.g3_dave_select_panel.visible
 	modal_layer.scenario_select_panel.close_panel()
 	modal_layer.short_story_panel.close_panel()
+	modal_layer.g3_start_select_panel.close_panel()
+	modal_layer.g3_dave_select_panel.close_panel()
 	_panel_opened_from_title = false
+	if was_dave_select or _in_dave_sandbox or (runtime != null and runtime.has_method("is_dave_sandbox_mode") and bool(runtime.call("is_dave_sandbox_mode"))):
+		enter_title_screen()
+		return
 	modal_layer.show_title()
+
+
+func _on_g3_start_chapter_selected(script_name: String, is_dave: bool) -> void:
+	if script_name.is_empty():
+		return
+	if is_dave:
+		start_dave_channel_flow(script_name, -1)
+	else:
+		start_script_directly(script_name, false)
+
+
+func _on_g3_dave_episode_selected(script_name: String, prologue_enabled: bool) -> void:
+	if script_name.is_empty():
+		return
+	start_dave_channel_flow(script_name, 1 if prologue_enabled else 0)
+
+
+func _on_g3_dave_prologue_play_requested() -> void:
+	start_dave_channel_flow("dav_op", 1)
+
+
+func _on_g3_dave_back_to_start_select() -> void:
+	modal_layer.g3_dave_select_panel.close_panel()
+	_in_dave_sandbox = false
+	if runtime != null and runtime.has_method("exit_dave_channel"):
+		runtime.call("exit_dave_channel")
+	audio_mgr.stop_all()
+	audio_mgr.apply_audio_deltas([{"op": "play_bgm", "name": _get_title_bgm(), "volume": 0.9, "fade_ms": 400, "loop_all": true}])
+	_panel_opened_from_title = true
+	modal_layer.hide_title()
+	modal_layer.g3_start_select_panel.open_panel()
+
+
+## 启动第三部戴夫冲冲频道沙箱（硬锁主线存读档与自动存档，退出或命中 Go_DaveSelect 时原子清零回 720p 选篇页）。
+func start_dave_channel_flow(script_name: String, prologue_mode: int = -1) -> void:
+	if not _initialized or runtime == null:
+		return
+	_in_recollection = false
+	_in_dave_sandbox = true
+	_return_to_short_stories = false
+	_extra_movie_playing = false
+	_extra_movie_queue.clear()
+	_panel_opened_from_title = false
+	modal_layer.cancel_intro_silently()
+	modal_layer.hide_title()
+	modal_layer.hide_jump_confirm()
+	modal_layer.close_all_meta_panels()
+	choice_movie_layer.hide_choices()
+	choice_movie_layer.stop_eyecatch_immediately(false)
+	choice_movie_layer.stop_movie_immediately(false)
+	hud_layer.clear_fw_slots()
+	stage_layer.clear_all_slots()
+	_on_stop_skip_auto()
+	audio_mgr.stop_all()
+	_in_gameplay = true
+	hud_layer.set_ui_hidden(false)
+	hud_layer.set_hud_enabled(true)
+	hud_layer.apply_preferences()
+	var delta: Dictionary = runtime.call("start_dave_channel", script_name, prologue_mode)
+	_apply_vm_delta(delta)
+
+
+## 原子退出第三部戴夫频道沙箱：清零 #540/#999、清空舞台与视频纹理并直回 720p 戴夫 8 选篇页（绝不串档或误回标题）。
+func exit_dave_to_select() -> void:
+	_in_gameplay = false
+	_in_recollection = false
+	_in_dave_sandbox = false
+	_extra_movie_playing = false
+	_extra_movie_queue.clear()
+	if runtime != null:
+		if runtime.has_method("exit_dave_channel"):
+			runtime.call("exit_dave_channel")
+		runtime.call("set_skip_mode", false)
+		runtime.call("set_auto_mode", false)
+	modal_layer.close_all_meta_panels()
+	modal_layer.hide_jump_confirm()
+	modal_layer.hide_generic_confirm()
+	modal_layer.hide_title()
+	choice_movie_layer.hide_choices()
+	choice_movie_layer.stop_eyecatch_immediately(false)
+	choice_movie_layer.stop_movie_immediately(false)
+	hud_layer.clear_fw_slots()
+	hud_layer.set_hud_enabled(false)
+	stage_layer.clear_all_slots()
+	stage_layer.set_skip_suppress_videos(false)
+	audio_mgr.stop_all()
+	if runtime != null and runtime.has_method("purge_unused_textures"):
+		runtime.call("purge_unused_textures")
+	modal_layer.g3_dave_select_panel.open_panel()
+	audio_mgr.apply_audio_deltas([{"op": "play_bgm", "name": "bgm22", "volume": 0.9, "fade_ms": 400, "loop_all": true}])
 
 
 func _on_scenario_game_end_requested() -> void:
@@ -1033,6 +1270,7 @@ func return_to_short_story_select() -> void:
 	hud_layer.clear_fw_slots()
 	hud_layer.set_hud_enabled(false)
 	stage_layer.clear_all_slots()
+	stage_layer.set_skip_suppress_videos(false)
 	audio_mgr.stop_all()
 	if runtime != null and runtime.has_method("purge_unused_textures"):
 		runtime.call("purge_unused_textures")
@@ -1046,18 +1284,36 @@ func _on_hud_advance_requested() -> void:
 		return
 	if stage_layer.is_transition_active():
 		stage_layer.finish_transition_immediately()
+		return
 	var delta: Dictionary = runtime.call("advance_click")
 	_apply_vm_delta(delta)
 
 
 func _on_stop_skip_auto() -> void:
+	_ctrl_hold_skip = false
+	_ctrl_prev_skip_mode = false
 	if runtime == null:
 		return
 	runtime.call("set_skip_mode", false)
 	runtime.call("set_auto_mode", false)
+	if stage_layer != null:
+		stage_layer.set_skip_suppress_videos(false)
 	_auto_elapsed_ms = 0.0
 	_skip_accum_ms = 0.0
 	hud_layer.sync_mode_buttons()
+
+
+func _is_save_blocked() -> bool:
+	if _in_recollection or _in_dave_sandbox:
+		return true
+	if runtime != null:
+		if runtime.has_method("is_save_blocked") and bool(runtime.call("is_save_blocked")):
+			return true
+		if runtime.has_method("is_recollection_mode") and bool(runtime.call("is_recollection_mode")):
+			return true
+		if runtime.has_method("is_dave_sandbox_mode") and bool(runtime.call("is_dave_sandbox_mode")):
+			return true
+	return false
 
 
 func _on_open_log_requested() -> void:
@@ -1081,12 +1337,12 @@ func _on_open_menu_requested() -> void:
 	hud_layer.reset_gesture_state()
 	_panel_opened_from_title = false
 	audio_mgr.play_sysvoice_event("menu_open")
-	modal_layer.config_panel.open_panel("menu", false, _in_recollection)
+	modal_layer.config_panel.open_panel("menu", false, _in_recollection, _in_dave_sandbox)
 
 
 func _on_menu_open_save() -> void:
-	if _in_recollection:
-		modal_layer.show_toast("回想模式下禁止存档")
+	if _is_save_blocked():
+		modal_layer.show_toast("戴夫频道沙箱下禁止存档" if _in_dave_sandbox else "回想模式下禁止存档")
 		return
 	modal_layer.config_panel.close_panel()
 	audio_mgr.play_sysvoice_event("save_open")
@@ -1094,8 +1350,8 @@ func _on_menu_open_save() -> void:
 
 
 func _on_menu_open_load() -> void:
-	if _in_recollection:
-		modal_layer.show_toast("回想模式下禁止读档")
+	if _is_save_blocked():
+		modal_layer.show_toast("戴夫频道沙箱下禁止读档" if _in_dave_sandbox else "回想模式下禁止读档")
 		return
 	modal_layer.config_panel.close_panel()
 	audio_mgr.play_sysvoice_event("load_open")
@@ -1117,7 +1373,7 @@ func _on_meta_back_requested() -> void:
 		if _panel_opened_from_title:
 			modal_layer.refresh_title_buttons()
 		else:
-			modal_layer.config_panel.open_panel("menu", false, _in_recollection)
+			modal_layer.config_panel.open_panel("menu", false, _in_recollection, _in_dave_sandbox)
 		return
 	if modal_layer.config_panel.visible:
 		modal_layer.config_panel.close_panel()
@@ -1149,8 +1405,8 @@ func _on_meta_game_end_requested() -> void:
 
 
 func _on_save_slot_requested(tab: String, slot_index: int, is_overwrite: bool) -> void:
-	if _in_recollection or bool(runtime.call("is_recollection_mode")):
-		modal_layer.show_toast("回想模式下禁止存档")
+	if _is_save_blocked():
+		modal_layer.show_toast("戴夫频道沙箱下禁止存档" if _in_dave_sandbox else "回想模式下禁止存档")
 		return
 	var prefs: Dictionary = runtime.call("get_preferences")
 	if is_overwrite and bool(prefs.get("confirm_save_overwrite", true)):
@@ -1173,8 +1429,8 @@ func _perform_save_slot(tab: String, slot_index: int) -> bool:
 
 
 func _on_load_slot_requested(tab: String, slot_index: int) -> void:
-	if _in_recollection or bool(runtime.call("is_recollection_mode")):
-		modal_layer.show_toast("回想模式下禁止读档")
+	if _is_save_blocked():
+		modal_layer.show_toast("戴夫频道沙箱下禁止读档" if _in_dave_sandbox else "回想模式下禁止读档")
 		return
 	var prefs: Dictionary = runtime.call("get_preferences")
 	if bool(prefs.get("confirm_load", true)):
@@ -1192,6 +1448,7 @@ func _perform_load_slot(tab: String, slot_index: int) -> bool:
 		modal_layer.hide_title()
 		_panel_opened_from_title = false
 		_in_recollection = false
+		_in_dave_sandbox = false
 		_in_gameplay = true
 		hud_layer.set_ui_hidden(false)
 		hud_layer.set_hud_enabled(true)
@@ -1277,6 +1534,11 @@ func _on_extra_close_requested() -> void:
 
 func _on_extra_play_movie(movie_name: String) -> void:
 	_extra_movie_playing = true
+	_extra_movie_queue.clear()
+	if movie_name.to_lower() == "blam001_fl":
+		# 原盘 BLA_M001.cst 依次三段连播 blam001_fl -> blam001_ml -> blam001_bl
+		_extra_movie_queue.append("blam001_ml")
+		_extra_movie_queue.append("blam001_bl")
 	modal_layer.extra_panel.visible = false
 	var prefs: Dictionary = runtime.call("get_preferences")
 	var skippable := bool(prefs.get("movie_skip_enabled", true))
@@ -1293,6 +1555,7 @@ func _on_extra_start_recollection(script_name: String, kaisou_id: int) -> void:
 	choice_movie_layer.stop_eyecatch_immediately(false)
 	hud_layer.clear_fw_slots()
 	stage_layer.clear_all_slots()
+	_on_stop_skip_auto()
 	audio_mgr.stop_all()
 	_in_recollection = true
 	_in_gameplay = true
@@ -1319,6 +1582,7 @@ func exit_recollection_to_extra() -> void:
 	hud_layer.clear_fw_slots()
 	hud_layer.set_hud_enabled(false)
 	stage_layer.clear_all_slots()
+	stage_layer.set_skip_suppress_videos(false)
 	audio_mgr.stop_all()
 	if runtime != null and runtime.has_method("purge_unused_textures"):
 		runtime.call("purge_unused_textures")
@@ -1340,18 +1604,33 @@ func _on_quick_action(action_id: String) -> void:
 				var vch := int(st.get("last_voice_channel", 11))
 				audio_mgr.apply_audio_deltas([{"op": "play_voice", "name": vname, "channel_id": vch, "interrupt_prev": true}])
 		"skip":
+			_ctrl_hold_skip = false
+			_ctrl_prev_skip_mode = false
 			var new_skip := not bool(st.get("skip_mode", false))
 			runtime.call("set_auto_mode", false)
 			runtime.call("set_skip_mode", new_skip)
+			stage_layer.set_skip_suppress_videos(new_skip)
 			if new_skip:
 				hud_layer.complete_typing_instantly()
 			hud_layer.sync_mode_buttons()
 		"auto":
+			_ctrl_hold_skip = false
+			_ctrl_prev_skip_mode = false
 			var new_auto := not bool(st.get("auto_mode", false))
 			runtime.call("set_skip_mode", false)
 			runtime.call("set_auto_mode", new_auto)
+			stage_layer.set_skip_suppress_videos(false)
 			_auto_elapsed_ms = 0.0
 			hud_layer.sync_mode_buttons()
+		"save":
+			if _is_save_blocked():
+				modal_layer.show_toast("当前模式下禁止存档")
+				return
+			_on_stop_skip_auto()
+			hud_layer.reset_gesture_state()
+			_panel_opened_from_title = false
+			audio_mgr.play_sysvoice_event("save_open")
+			modal_layer.save_load_panel.open_panel("save", false)
 		"next":
 			_on_stop_skip_auto()
 			var prefs: Dictionary = runtime.call("get_preferences")
@@ -1368,8 +1647,8 @@ func _on_quick_action(action_id: String) -> void:
 			else:
 				modal_layer.show_toast("已到达可回退最早位置")
 		"qsave":
-			if _in_recollection or bool(st.get("recollection_mode", false)):
-				modal_layer.show_toast("回想模式下禁止快速存档")
+			if _is_save_blocked():
+				modal_layer.show_toast("当前模式下禁止快速存档")
 				return
 			var thumb: PackedByteArray = stage_layer.capture_stage_thumbnail()
 			var ok: bool = bool(runtime.call("quick_save_with_thumb", thumb))
@@ -1377,8 +1656,8 @@ func _on_quick_action(action_id: String) -> void:
 				audio_mgr.play_sysvoice_event("qsave")
 			modal_layer.show_toast("快速存档已保存" if ok else "快速存档失败")
 		"qload":
-			if _in_recollection or bool(st.get("recollection_mode", false)):
-				modal_layer.show_toast("回想模式下禁止快速读档")
+			if _is_save_blocked():
+				modal_layer.show_toast("当前模式下禁止快速读档")
 				return
 			_on_stop_skip_auto()
 			var d: Dictionary = runtime.call("quick_load")
@@ -1405,6 +1684,7 @@ func _execute_jump_to_next_choice() -> void:
 	if runtime == null:
 		return
 	stage_layer.finish_transition_immediately()
+	stage_layer.stop_all_stage_videos()
 	var delta: Dictionary = runtime.call("jump_to_next_choice")
 	_apply_vm_delta(delta)
 
@@ -1418,6 +1698,12 @@ func _on_choice_selected(choice_seq: int, option_index: int) -> void:
 
 func _on_movie_completed(_movie_name: String, _played: bool, _purged_bytes: int) -> void:
 	if _extra_movie_playing:
+		if not _extra_movie_queue.is_empty():
+			var next_mv: String = str(_extra_movie_queue.pop_front())
+			var prefs: Dictionary = runtime.call("get_preferences")
+			var skippable := bool(prefs.get("movie_skip_enabled", true))
+			choice_movie_layer.play_movie(next_mv, skippable, 100)
+			return
 		_extra_movie_playing = false
 		modal_layer.extra_panel.open_panel("movie", true)
 		audio_mgr.play_extra_bgm(_get_title_bgm())
@@ -1431,13 +1717,62 @@ func _on_movie_completed(_movie_name: String, _played: bool, _purged_bytes: int)
 func _on_eyecatch_completed(kind: String, _skipped: bool) -> void:
 	if runtime == null or not _in_gameplay:
 		return
-	# eyecatch02 / eyecatch_no_se 退场先清纯舞台与头像槽，确保后续新场 rdraw 从纯黑平滑淡入，绝不闪回旧场景背景
+	# G3 720p eyecatch 或 G1/G2 eyecatch02 / eyecatch_no_se 退场先清纯舞台与头像槽，确保新场从纯黑淡入不闪回旧背景
 	var klo := kind.to_lower()
-	if klo == "eyecatch02" or klo == "eyecatch_no_se":
+	var is_g3_ec := choice_movie_layer != null and choice_movie_layer.get_last_eyecatch_style() == "grisaia3"
+	if is_g3_ec or klo == "eyecatch02" or klo == "eyecatch_no_se":
 		stage_layer.clear_all_slots()
 		hud_layer.clear_fw_slots()
 	var delta: Dictionary = runtime.call("notify_eyecatch_finished")
 	_apply_vm_delta(delta)
+
+
+func _can_accept_gameplay_shortcut() -> bool:
+	return (
+		_initialized
+		and _in_gameplay
+		and not choice_movie_layer.is_choice_visible()
+		and not choice_movie_layer.is_movie_active()
+		and not choice_movie_layer.is_eyecatch_active()
+		and not modal_layer.is_any_blocking_modal_open()
+	)
+
+
+func _start_ctrl_hold_skip() -> void:
+	if _ctrl_hold_skip:
+		return
+	if hud_layer != null and hud_layer.is_ui_hidden():
+		hud_layer.set_ui_hidden(false)
+	var prev_skip := false
+	if runtime != null and runtime.has_method("get_vm_state"):
+		prev_skip = bool((runtime.call("get_vm_state") as Dictionary).get("skip_mode", false))
+	_ctrl_prev_skip_mode = prev_skip
+	_ctrl_hold_skip = true
+	_skip_accum_ms = 0.0
+	if runtime != null and _initialized:
+		runtime.call("set_auto_mode", false)
+		runtime.call("set_skip_mode", true)
+	if audio_mgr != null:
+		audio_mgr.stop_voice()
+	if stage_layer != null:
+		stage_layer.set_skip_suppress_videos(true)
+	if hud_layer != null:
+		hud_layer.sync_mode_buttons()
+
+
+func _stop_ctrl_hold_skip(restore_prev: bool = true) -> void:
+	if not _ctrl_hold_skip:
+		return
+	_ctrl_hold_skip = false
+	_skip_accum_ms = 0.0
+	var keep_skip := restore_prev and _ctrl_prev_skip_mode
+	_ctrl_prev_skip_mode = false
+	if runtime != null and _initialized:
+		runtime.call("set_skip_mode", keep_skip)
+	if stage_layer != null:
+		stage_layer.set_skip_suppress_videos(keep_skip)
+	if hud_layer != null:
+		hud_layer.sync_mode_buttons()
 
 
 func _input(event: InputEvent) -> void:
@@ -1445,34 +1780,65 @@ func _input(event: InputEvent) -> void:
 		return
 	if event is InputEventKey:
 		var k: InputEventKey = event
-		if k.pressed and not k.echo and k.keycode == KEY_ESCAPE:
-			if modal_layer.is_generic_confirm_visible():
-				modal_layer.hide_generic_confirm()
+		if k.keycode == KEY_CTRL:
+			if k.pressed:
+				if not k.echo and _can_accept_gameplay_shortcut():
+					_start_ctrl_hold_skip()
+					get_viewport().set_input_as_handled()
+			else:
+				if _ctrl_hold_skip:
+					_stop_ctrl_hold_skip(true)
+					get_viewport().set_input_as_handled()
+			return
+		if k.pressed and (k.keycode == KEY_SPACE or k.keycode == KEY_ENTER or k.keycode == KEY_KP_ENTER):
+			if _can_accept_gameplay_shortcut():
+				if not k.echo:
+					hud_layer.trigger_primary_tap_from_shortcut()
 				get_viewport().set_input_as_handled()
-			elif modal_layer.is_jump_confirm_visible():
-				modal_layer.hide_jump_confirm()
-				get_viewport().set_input_as_handled()
-			elif modal_layer.log_panel.visible:
-				modal_layer.log_panel.close_panel()
-				get_viewport().set_input_as_handled()
-			elif modal_layer.save_load_panel.visible or modal_layer.config_panel.visible:
-				_on_meta_back_requested()
-				get_viewport().set_input_as_handled()
-			elif modal_layer.short_story_panel.visible:
-				_on_short_story_back_to_scenario()
-				get_viewport().set_input_as_handled()
-			elif modal_layer.scenario_select_panel.visible:
-				_on_scenario_back_to_title()
-				get_viewport().set_input_as_handled()
-			elif modal_layer.extra_panel.visible:
-				if modal_layer.extra_panel.is_cg_fullscreen_active():
-					modal_layer.extra_panel.close_cg_fullscreen()
-				else:
-					_on_extra_close_requested()
-				get_viewport().set_input_as_handled()
-			elif _in_gameplay and not choice_movie_layer.is_movie_active() and not choice_movie_layer.is_eyecatch_active():
-				_on_open_menu_requested()
-				get_viewport().set_input_as_handled()
+			return
+		if k.pressed and not k.echo:
+			if k.keycode == KEY_ESCAPE:
+				if modal_layer.is_generic_confirm_visible():
+					modal_layer.hide_generic_confirm()
+					get_viewport().set_input_as_handled()
+				elif modal_layer.is_jump_confirm_visible():
+					modal_layer.hide_jump_confirm()
+					get_viewport().set_input_as_handled()
+				elif modal_layer.log_panel.visible:
+					modal_layer.log_panel.close_panel()
+					get_viewport().set_input_as_handled()
+				elif modal_layer.save_load_panel.visible or modal_layer.config_panel.visible:
+					_on_meta_back_requested()
+					get_viewport().set_input_as_handled()
+				elif modal_layer.short_story_panel.visible:
+					_on_short_story_back_to_scenario()
+					get_viewport().set_input_as_handled()
+				elif modal_layer.g3_dave_select_panel.visible:
+					_on_g3_dave_back_to_start_select()
+					get_viewport().set_input_as_handled()
+				elif modal_layer.scenario_select_panel.visible or modal_layer.g3_start_select_panel.visible:
+					_on_scenario_back_to_title()
+					get_viewport().set_input_as_handled()
+				elif modal_layer.extra_panel.visible:
+					if modal_layer.extra_panel.is_cg_fullscreen_active():
+						modal_layer.extra_panel.close_cg_fullscreen()
+					else:
+						_on_extra_close_requested()
+					get_viewport().set_input_as_handled()
+				elif _in_gameplay and not choice_movie_layer.is_movie_active() and not choice_movie_layer.is_eyecatch_active():
+					_on_open_menu_requested()
+					get_viewport().set_input_as_handled()
+	elif event is InputEventMouseButton:
+		var mb: InputEventMouseButton = event
+		if mb.pressed and mb.device != InputEvent.DEVICE_ID_EMULATION:
+			if mb.button_index == MOUSE_BUTTON_WHEEL_UP:
+				if _can_accept_gameplay_shortcut():
+					_on_open_log_requested()
+					get_viewport().set_input_as_handled()
+			elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+				if _can_accept_gameplay_shortcut():
+					hud_layer.trigger_primary_tap_from_shortcut()
+					get_viewport().set_input_as_handled()
 
 
 func _apply_vm_delta(delta: Dictionary) -> void:
@@ -1488,7 +1854,7 @@ func _apply_vm_delta(delta: Dictionary) -> void:
 		hud_layer.apply_fw_stage_delta(stage_d)
 
 	# 分支挂起自动存档已在 Rust 落盘，此处顺手补写 192×108 纯舞台缩略图（绝不重复占槽）
-	if bool(delta.get("auto_save_requested", false)) and not _in_recollection and runtime != null and runtime.has_method("update_latest_auto_thumbnail"):
+	if bool(delta.get("auto_save_requested", false)) and not _is_save_blocked() and runtime != null and runtime.has_method("update_latest_auto_thumbnail"):
 		var auto_thumb: PackedByteArray = stage_layer.capture_stage_thumbnail()
 		if auto_thumb.size() > 0:
 			runtime.call("update_latest_auto_thumbnail", auto_thumb)
@@ -1518,6 +1884,7 @@ func _apply_vm_delta(delta: Dictionary) -> void:
 			_on_stop_skip_auto()
 			hud_layer.reset_gesture_state()
 			choice_movie_layer.hide_choices()
+			stage_layer.stop_all_stage_videos()
 			var mname := str(delta.get("movie_name", ""))
 			var prefs: Dictionary = runtime.call("get_preferences")
 			var mskip := bool(delta.get("movie_skippable", true)) and bool(prefs.get("movie_skip_enabled", true))
@@ -1527,6 +1894,7 @@ func _apply_vm_delta(delta: Dictionary) -> void:
 			_on_stop_skip_auto()
 			hud_layer.reset_gesture_state()
 			choice_movie_layer.hide_choices()
+			stage_layer.stop_all_stage_videos()
 			var ec_var: Variant = delta.get("eyecatch", null)
 			if ec_var is Dictionary:
 				choice_movie_layer.play_eyecatch(ec_var)
@@ -1537,9 +1905,13 @@ func _apply_vm_delta(delta: Dictionary) -> void:
 			call_deferred("_advance_fes_automatically")
 		"ended_recollection":
 			exit_recollection_to_extra()
+		"ended_to_dave_select":
+			exit_dave_to_select()
 		"ended_to_title":
 			if _in_recollection:
 				exit_recollection_to_extra()
+			elif _in_dave_sandbox:
+				exit_dave_to_select()
 			elif _return_to_short_stories:
 				return_to_short_story_select()
 			else:
@@ -1570,15 +1942,13 @@ func _process(delta: float) -> void:
 			get_tree().quit(0)
 			return
 	if not _initialized or not _in_gameplay:
+		_stop_ctrl_hold_skip(false)
 		return
 	if choice_movie_layer.is_movie_active() or choice_movie_layer.is_eyecatch_active() or modal_layer.is_any_blocking_modal_open():
-		stage_layer.set_mouth_anim_active(false)
-		hud_layer.set_mouth_anim_active(false)
+		_stop_ctrl_hold_skip(false)
 		return
-
-	var mouth_active := audio_mgr.is_voice_playing() or hud_layer.is_actively_typing()
-	stage_layer.set_mouth_anim_active(mouth_active)
-	hud_layer.set_mouth_anim_active(mouth_active)
+	if _ctrl_hold_skip and choice_movie_layer.is_choice_visible():
+		_stop_ctrl_hold_skip(false)
 
 	var st: Dictionary = runtime.call("get_vm_state")
 	var state_str := str(st.get("state", "idle"))
@@ -1592,13 +1962,28 @@ func _process(delta: float) -> void:
 			hud_layer.apply_fw_stage_delta(anim_d)
 
 	if state_str == "waiting_timer":
+		if _ctrl_hold_skip:
+			stage_layer.finish_transition_immediately()
+			var d_fast: Dictionary = runtime.call("advance_click")
+			_apply_vm_delta(d_fast)
+			return
 		var d: Dictionary = runtime.call("tick", maxi(dt_ms, 1))
 		if int(d.get("dirty_mask", 0)) != 0 or str(d.get("state", "")) != "waiting_timer":
 			_apply_vm_delta(d)
 		return
 
 	if state_str == "waiting_click":
-		if bool(st.get("skip_mode", false)):
+		if _ctrl_hold_skip:
+			var cprefs: Dictionary = runtime.call("get_preferences")
+			var cskip_interval := float(cprefs.get("skip_speed_ms", 35))
+			_skip_accum_ms += delta * 1000.0
+			if _skip_accum_ms >= cskip_interval:
+				_skip_accum_ms = 0.0
+				stage_layer.finish_transition_immediately()
+				hud_layer.complete_typing_instantly()
+				var d_ctrl: Dictionary = runtime.call("advance_click")
+				_apply_vm_delta(d_ctrl)
+		elif bool(st.get("skip_mode", false)):
 			var sprefs: Dictionary = runtime.call("get_preferences")
 			var skip_interval := float(sprefs.get("skip_speed_ms", 35))
 			_skip_accum_ms += delta * 1000.0
@@ -1611,7 +1996,14 @@ func _process(delta: float) -> void:
 				else:
 					hud_layer.sync_mode_buttons()
 		elif bool(st.get("auto_mode", false)):
-			if hud_layer.is_typing_complete() and not audio_mgr.is_voice_playing() and not stage_layer.is_transition_active():
+			if hud_layer.is_waiting_inline_click() and not stage_layer.is_transition_active():
+				_auto_elapsed_ms += delta * 1000.0
+				var prefs_inline: Dictionary = runtime.call("get_preferences")
+				var wait_inline_ms := float(prefs_inline.get("auto_wait_ms", 1800))
+				if _auto_elapsed_ms >= wait_inline_ms:
+					_auto_elapsed_ms = 0.0
+					hud_layer.resume_inline_click()
+			elif hud_layer.is_typing_complete() and not audio_mgr.is_voice_playing() and not stage_layer.is_transition_active():
 				_auto_elapsed_ms += delta * 1000.0
 				var prefs: Dictionary = runtime.call("get_preferences")
 				var wait_ms := float(prefs.get("auto_wait_ms", 1800))
@@ -1626,12 +2018,15 @@ func _process(delta: float) -> void:
 func _notification(what: int) -> void:
 	match what:
 		NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_APPLICATION_FOCUS_OUT:
+			_stop_ctrl_hold_skip(true)
 			if hud_layer != null:
 				hud_layer.reset_gesture_state()
 			if audio_mgr != null:
 				audio_mgr.pause_all_for_lifecycle()
 			if choice_movie_layer != null:
 				choice_movie_layer.set_movie_paused(true)
+			if stage_layer != null:
+				stage_layer.set_stage_videos_paused(true)
 			if runtime != null and _initialized:
 				runtime.call("save_global_state")
 		NOTIFICATION_APPLICATION_RESUMED, NOTIFICATION_APPLICATION_FOCUS_IN:
@@ -1643,6 +2038,8 @@ func _notification(what: int) -> void:
 				audio_mgr.resume_all_from_lifecycle()
 			if choice_movie_layer != null:
 				choice_movie_layer.set_movie_paused(false)
+			if stage_layer != null:
+				stage_layer.set_stage_videos_paused(false)
 		NOTIFICATION_OS_MEMORY_WARNING:
 			if runtime != null and _initialized:
 				runtime.call("purge_unused_textures")
@@ -1662,6 +2059,7 @@ func get_debug_summary() -> Dictionary:
 		"runtime_errors": _runtime_errors.duplicate(),
 		"vm_state": runtime.call("get_vm_state") if runtime != null and _initialized else {},
 		"stage_pool": stage_layer.get_pool_stats() if stage_layer != null else {},
+		"stage_videos": stage_layer.get_video_pool_stats() if stage_layer != null else {},
 		"fw_0": hud_layer.get_fw_debug_state("fw_0") if hud_layer != null else {},
 		"typewriter": hud_layer.get_typewriter_state() if hud_layer != null else {},
 		"eyecatch": choice_movie_layer.get_eyecatch_debug_state() if choice_movie_layer != null else {},

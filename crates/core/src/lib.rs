@@ -16,6 +16,7 @@ pub mod hg3;
 pub mod kif;
 pub mod profile;
 pub mod profile_g2;
+pub mod profile_g3;
 pub mod richtext;
 pub mod save;
 pub mod stage;

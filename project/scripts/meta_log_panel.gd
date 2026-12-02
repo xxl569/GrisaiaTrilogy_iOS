@@ -10,12 +10,44 @@ signal close_requested
 const FONT_PATH := "res://assets/fonts/WenQuanYiMicroHei-CN.ttf"
 const VISIBLE_ROWS := 6
 
+const LAYOUT_PRESET_576P := {
+	"w": 1024.0, "h": 576.0,
+	"top_h": 46.0, "title_pos": Vector2(22.0, 8.0), "title_sz": Vector2(300.0, 30.0), "title_font": 21,
+	"info_pos": Vector2(360.0, 12.0), "info_sz": Vector2(460.0, 24.0), "info_font": 14,
+	"close_pos": Vector2(856.0, 7.0), "close_sz": Vector2(146.0, 32.0), "close_font": 14,
+	"row_x": 24.0, "row_y0": 56.0, "row_step": 84.0, "row_w": 906.0, "row_h": 78.0,
+	"sp_pos": Vector2(14.0, 6.0), "sp_sz": Vector2(154.0, 26.0), "sp_font": 16,
+	"vbtn_pos": Vector2(14.0, 40.0), "vbtn_sz": Vector2(78.0, 28.0),
+	"body_pos": Vector2(178.0, 8.0), "body_sz": Vector2(714.0, 64.0), "body_font": 16,
+	"scroll_x": 944.0, "scroll_w": 58.0, "scroll_btn_h": 34.0,
+	"top_btn_y": 56.0, "up_btn_y": 96.0, "slider_pos": Vector2(958.0, 138.0), "slider_sz": Vector2(30.0, 338.0),
+	"down_btn_y": 482.0, "bot_btn_y": 522.0,
+}
+const LAYOUT_PRESET_720P := {
+	"w": 1280.0, "h": 720.0,
+	"top_h": 54.0, "title_pos": Vector2(28.0, 10.0), "title_sz": Vector2(360.0, 34.0), "title_font": 25,
+	"info_pos": Vector2(420.0, 15.0), "info_sz": Vector2(640.0, 26.0), "info_font": 16,
+	"close_pos": Vector2(1088.0, 9.0), "close_sz": Vector2(166.0, 36.0), "close_font": 16,
+	"row_x": 28.0, "row_y0": 66.0, "row_step": 106.0, "row_w": 1144.0, "row_h": 98.0,
+	"sp_pos": Vector2(18.0, 10.0), "sp_sz": Vector2(190.0, 30.0), "sp_font": 19,
+	"vbtn_pos": Vector2(18.0, 50.0), "vbtn_sz": Vector2(94.0, 34.0),
+	"body_pos": Vector2(220.0, 10.0), "body_sz": Vector2(906.0, 80.0), "body_font": 19,
+	"scroll_x": 1190.0, "scroll_w": 66.0, "scroll_btn_h": 40.0,
+	"top_btn_y": 66.0, "up_btn_y": 114.0, "slider_pos": Vector2(1206.0, 164.0), "slider_sz": Vector2(34.0, 440.0),
+	"down_btn_y": 614.0, "bot_btn_y": 662.0,
+}
+
 var _runtime: Node = null
 var _audio_mgr: Node = null
 var _font: Font = null
+var _is_720p_layout: bool = false
 
 var _total_entries: int = 0
 var _scroll_offset: int = 0 # 0 = 最新一条在最底部（get_backlog_page 倒序偏移）
+var _top_bar: ColorRect = null
+var _title_lbl: Label = null
+var _close_btn: Button = null
+var _scroll_btns: Dictionary = {}
 var _rows: Array[Dictionary] = []
 var _info_label: Label = null
 var _slider: VSlider = null
@@ -78,14 +110,16 @@ func _build_ui() -> void:
 	add_child(bg)
 	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
-	var top := ColorRect.new()
-	top.position = Vector2(0.0, 0.0)
-	top.size = Vector2(1024.0, 46.0)
-	top.color = Color(0.07, 0.10, 0.17, 0.96)
-	top.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	add_child(top)
+	_top_bar = ColorRect.new()
+	_top_bar.position = Vector2(0.0, 0.0)
+	_top_bar.size = Vector2(1024.0, 46.0)
+	_top_bar.color = Color(0.07, 0.10, 0.17, 0.96)
+	_top_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_top_bar)
+	var top := _top_bar
 
-	var title := Label.new()
+	_title_lbl = Label.new()
+	var title := _title_lbl
 	title.text = "BACKLOG / 对白履历"
 	title.position = Vector2(22.0, 8.0)
 	title.size = Vector2(300.0, 30.0)
@@ -107,11 +141,11 @@ func _build_ui() -> void:
 	_info_label.add_theme_color_override("font_color", Color(0.76, 0.84, 0.96, 0.92))
 	top.add_child(_info_label)
 
-	var close_btn := _make_btn("LogCloseBtn", "返回剧情 (×)", 14)
-	close_btn.position = Vector2(856.0, 7.0)
-	close_btn.size = Vector2(146.0, 32.0)
-	close_btn.gui_input.connect(_on_close_btn_gui_input)
-	top.add_child(close_btn)
+	_close_btn = _make_btn("LogCloseBtn", "返回剧情 (×)", 14)
+	_close_btn.position = Vector2(856.0, 7.0)
+	_close_btn.size = Vector2(146.0, 32.0)
+	_close_btn.gui_input.connect(_on_close_btn_gui_input)
+	top.add_child(_close_btn)
 
 	# 固定 6 行虚拟化履历池（严禁按履历总数 add_child）
 	for i in range(VISIBLE_ROWS):
@@ -173,12 +207,14 @@ func _build_ui() -> void:
 	btn_top.size = Vector2(58.0, 34.0)
 	btn_top.gui_input.connect(_on_scroll_btn_gui_input.bind("top"))
 	add_child(btn_top)
+	_scroll_btns["top"] = btn_top
 
 	var btn_up := _make_btn("LogScrollUpBtn", "▲", 13)
 	btn_up.position = Vector2(944.0, 96.0)
 	btn_up.size = Vector2(58.0, 34.0)
 	btn_up.gui_input.connect(_on_scroll_btn_gui_input.bind("up"))
 	add_child(btn_up)
+	_scroll_btns["up"] = btn_up
 
 	_slider = VSlider.new()
 	_slider.name = "LogScrollSlider"
@@ -197,17 +233,77 @@ func _build_ui() -> void:
 	btn_down.size = Vector2(58.0, 34.0)
 	btn_down.gui_input.connect(_on_scroll_btn_gui_input.bind("down"))
 	add_child(btn_down)
+	_scroll_btns["down"] = btn_down
 
 	var btn_bot := _make_btn("LogScrollBottomBtn", "底", 13)
 	btn_bot.position = Vector2(944.0, 522.0)
 	btn_bot.size = Vector2(58.0, 34.0)
 	btn_bot.gui_input.connect(_on_scroll_btn_gui_input.bind("bottom"))
 	add_child(btn_bot)
+	_scroll_btns["bottom"] = btn_bot
 
 
-func setup(runtime_node: Node, audio_mgr: Node) -> void:
+func setup(runtime_node: Node, audio_mgr: Node, logical_w: int = 1024, _logical_h: int = 576) -> void:
 	_runtime = runtime_node
 	_audio_mgr = audio_mgr
+	_apply_layout_preset(logical_w >= 1280)
+
+
+func _apply_layout_preset(use_720p: bool) -> void:
+	_is_720p_layout = use_720p
+	var p: Dictionary = LAYOUT_PRESET_720P if use_720p else LAYOUT_PRESET_576P
+	if _top_bar != null:
+		_top_bar.size = Vector2(float(p["w"]), float(p["top_h"]))
+	if _title_lbl != null:
+		_title_lbl.position = p["title_pos"]
+		_title_lbl.size = p["title_sz"]
+		_title_lbl.add_theme_font_size_override("font_size", int(p["title_font"]))
+	if _info_label != null:
+		_info_label.position = p["info_pos"]
+		_info_label.size = p["info_sz"]
+		_info_label.add_theme_font_size_override("font_size", int(p["info_font"]))
+	if _close_btn != null:
+		_close_btn.position = p["close_pos"]
+		_close_btn.size = p["close_sz"]
+		_close_btn.add_theme_font_size_override("font_size", int(p["close_font"]))
+	var rx := float(p["row_x"])
+	var ry0 := float(p["row_y0"])
+	var rstep := float(p["row_step"])
+	var rw := float(p["row_w"])
+	var rh := float(p["row_h"])
+	for i in range(_rows.size()):
+		var r: Dictionary = _rows[i]
+		(r["panel"] as Control).position = Vector2(rx, ry0 + float(i) * rstep)
+		(r["panel"] as Control).size = Vector2(rw, rh)
+		var sp: Label = r["speaker"]
+		sp.position = p["sp_pos"]
+		sp.size = p["sp_sz"]
+		sp.add_theme_font_size_override("font_size", int(p["sp_font"]))
+		var vb: Button = r["voice_btn"]
+		vb.position = p["vbtn_pos"]
+		vb.size = p["vbtn_sz"]
+		var bd: Label = r["body"]
+		bd.position = p["body_pos"]
+		bd.size = p["body_sz"]
+		bd.add_theme_font_size_override("font_size", int(p["body_font"]))
+	var sx := float(p["scroll_x"])
+	var sw := float(p["scroll_w"])
+	var sbh := float(p["scroll_btn_h"])
+	if _scroll_btns.has("top"):
+		(_scroll_btns["top"] as Control).position = Vector2(sx, float(p["top_btn_y"]))
+		(_scroll_btns["top"] as Control).size = Vector2(sw, sbh)
+	if _scroll_btns.has("up"):
+		(_scroll_btns["up"] as Control).position = Vector2(sx, float(p["up_btn_y"]))
+		(_scroll_btns["up"] as Control).size = Vector2(sw, sbh)
+	if _slider != null:
+		_slider.position = p["slider_pos"]
+		_slider.size = p["slider_sz"]
+	if _scroll_btns.has("down"):
+		(_scroll_btns["down"] as Control).position = Vector2(sx, float(p["down_btn_y"]))
+		(_scroll_btns["down"] as Control).size = Vector2(sw, sbh)
+	if _scroll_btns.has("bottom"):
+		(_scroll_btns["bottom"] as Control).position = Vector2(sx, float(p["bot_btn_y"]))
+		(_scroll_btns["bottom"] as Control).size = Vector2(sw, sbh)
 
 
 func open_panel() -> void:

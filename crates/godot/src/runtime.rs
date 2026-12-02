@@ -13,12 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cs2_core::audio::AudioDelta;
-use cs2_core::profile::{mount_game_vfs, GameId, GameMountConfig, GameProfile};
+use cs2_core::profile::{
+    compute_g3_progress, mount_game_vfs, resolve_g3_title_bg_entry, GameId, GameMountConfig,
+    GameProfile, G3_CG_TABS, G3_DAVE_EPISODES, G3_OMAKE_SYSVOICE_EXPORT_KEYS, G3_START_CHAPTERS,
+    G3_SYSVOICE_CHARS, G3_SYSVOICE_EVENTS,
+};
 use cs2_core::richtext::{TextAlign, TextSpan};
 use cs2_core::save::{GlobalState, SaveManager, SaveSlotId};
 use cs2_core::stage::{
     compose_sprite_from_vfs, decode_cg_fullscreen_rgba, decode_cg_thumbnail_rgba,
-    decode_hg3_entries_metadata, decode_hg3_entry_rgba, decode_sprite_anim_patches, ColorMode,
+    decode_hg3_entries_metadata, decode_hg3_entry_rgba, ColorMode,
     ComposedSprite, LayerKey, LayerSlotState, SlotMotionKind, StageCommitDelta, UiEntryRgba,
 };
 use cs2_core::text_fix::TextFixOverlay;
@@ -58,7 +62,6 @@ pub struct Cs2Runtime {
     tex_lru: GpuTextureLru<Gd<ImageTexture>>,
     ui_tex_cache: HashMap<String, (Gd<ImageTexture>, UiTexMeta)>,
     wipe_mask_cache: HashMap<String, (Gd<ImageTexture>, usize)>,
-    slot_patch_cache: HashMap<String, Vec<Gd<ImageTexture>>>,
     assets_root_dir: Option<PathBuf>,
     movie_ogv_dir: Option<PathBuf>,
     embedded_text_fix_json: Option<String>,
@@ -76,7 +79,6 @@ impl INode for Cs2Runtime {
             tex_lru: GpuTextureLru::new(DEFAULT_GPU_LRU_BUDGET_BYTES),
             ui_tex_cache: HashMap::new(),
             wipe_mask_cache: HashMap::new(),
-            slot_patch_cache: HashMap::new(),
             assets_root_dir: None,
             movie_ogv_dir: None,
             embedded_text_fix_json: None,
@@ -95,7 +97,6 @@ impl INode for Cs2Runtime {
             self.tex_lru.clear_all();
             self.ui_tex_cache.clear();
             self.wipe_mask_cache.clear();
-            self.slot_patch_cache.clear();
             self.core = None;
         }));
     }
@@ -196,7 +197,6 @@ impl Cs2Runtime {
             self.tex_lru.clear_all();
             self.ui_tex_cache.clear();
             self.wipe_mask_cache.clear();
-            self.slot_patch_cache.clear();
             self.movie_ogv_dir = None;
             self.text_fix_source = "none".to_string();
             self.text_fix_is_external = false;
@@ -413,7 +413,6 @@ impl Cs2Runtime {
     pub fn start_new_game(&mut self) -> Dictionary {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.tex_lru.release_all_slots();
-            self.slot_patch_cache.clear();
         }));
         self.run_vm_op("START_NEW_GAME", |core| core.vm.start_new_game())
     }
@@ -423,7 +422,6 @@ impl Cs2Runtime {
     pub fn start_script(&mut self, script_name: GString) -> Dictionary {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.tex_lru.release_all_slots();
-            self.slot_patch_cache.clear();
         }));
         let name = script_name.to_string();
         self.run_vm_op("START_SCRIPT", move |core| core.vm.start_script(&name))
@@ -483,7 +481,7 @@ impl Cs2Runtime {
                 .core
                 .as_mut()
                 .ok_or_else(|| "引擎尚未初始化".to_string())?;
-            if core.vm.is_recollection_mode() {
+            if core.vm.is_save_blocked() {
                 return Ok(false);
             }
             let max_slots = (core.profile.slots_per_page as u8).max(1);
@@ -523,7 +521,7 @@ impl Cs2Runtime {
                 .core
                 .as_mut()
                 .ok_or_else(|| "引擎尚未初始化".to_string())?;
-            if core.vm.is_recollection_mode() {
+            if core.vm.is_save_blocked() {
                 return Ok(false);
             }
             let max_slots = (core.profile.slots_per_page as u8).max(1);
@@ -560,7 +558,7 @@ impl Cs2Runtime {
         let blocked = catch_unwind(AssertUnwindSafe(|| {
             self.core
                 .as_ref()
-                .map(|c| c.vm.is_recollection_mode())
+                .map(|c| c.vm.is_save_blocked())
                 .unwrap_or(false)
         }))
         .unwrap_or(false);
@@ -774,7 +772,39 @@ impl Cs2Runtime {
                 &ev,
                 &core.vm.global_state.global_vars,
             ) {
-                Some(name) => GString::from(name.as_str()),
+                Some(name) => {
+                    if core.vfs.exists(&format!("se/{name}.ogg"))
+                        || core.vfs.exists(&format!("{name}.ogg"))
+                    {
+                        GString::from(name.as_str())
+                    } else if ev.eq_ignore_ascii_case("voltest") {
+                        // G3 原盘 se.int 仅含 asa/kaz 的 _022，其余角色按 conf_sound.fes 回退至 *_se_01 或 _023
+                        let prefix = core
+                            .profile
+                            .sysvoice_chars
+                            .iter()
+                            .find(|c| c.char_id == cid)
+                            .map(|c| c.voice_prefix)
+                            .unwrap_or("");
+                        let fb1 = format!("{prefix}_se_01");
+                        let fb2 = format!("se_{prefix}_023");
+                        if !prefix.is_empty()
+                            && (core.vfs.exists(&format!("pcm/{fb1}.ogg"))
+                                || core.vfs.exists(&format!("se/{fb1}.ogg"))
+                                || core.vfs.exists(&format!("{fb1}.ogg")))
+                        {
+                            GString::from(fb1.as_str())
+                        } else if !prefix.is_empty()
+                            && core.vfs.exists(&format!("se/{fb2}.ogg"))
+                        {
+                            GString::from(fb2.as_str())
+                        } else {
+                            GString::from(name.as_str())
+                        }
+                    } else {
+                        GString::from(name.as_str())
+                    }
+                }
                 None => GString::new(),
             }
         }))
@@ -798,10 +828,17 @@ impl Cs2Runtime {
             d.set("save_normal_pages", p.save_normal_pages as i64);
             d.set("slots_per_page", p.slots_per_page as i64);
             d.set("save_total_tabs", (p.save_normal_pages + 2) as i64);
+            d.set("title_hg3_asset", p.title_hg3_asset);
+            d.set("has_dynamic_title_bg", p.has_dynamic_title_bg);
             d.set("has_scenario_select", p.has_scenario_select);
+            d.set("start_select_mode", p.start_select_mode);
             d.set("has_short_stories", p.has_short_stories);
+            d.set("has_dave_channel", p.has_dave_channel);
             d.set("has_hscene_tab", p.has_hscene_tab);
+            d.set("has_cg_tabs", p.has_cg_tabs);
+            d.set("has_sysvoice_gallery", p.has_sysvoice_gallery);
             d.set("has_progress_tab", p.has_progress_tab);
+            d.set("progress_mode", p.progress_mode);
             d.set("short_story_count", p.short_stories.len() as i64);
             d.set("recollection_count", p.recollections.len() as i64);
             d.set("h_recollection_count", p.h_recollections.len() as i64);
@@ -942,6 +979,7 @@ impl Cs2Runtime {
             let wmode = core.vm.window_mode();
             d.set("window_mode", wmode.as_str());
             d.set("is_meswnd02", core.vm.is_meswnd02());
+            d.set("is_hmwnd", core.vm.is_hmwnd());
             d.set("game_id", core.profile.game_id.as_str());
             d.set("title_bgm", core.profile.title_bgm);
             d.set("rollback_len", core.vm.rollback_len() as i64);
@@ -958,7 +996,10 @@ impl Cs2Runtime {
                 core.vm.global_state.last_saved_slot.as_deref().unwrap_or(""),
             );
             d.set("recollection_mode", core.vm.is_recollection_mode());
+            d.set("dave_sandbox_mode", core.vm.is_dave_sandbox_mode());
+            d.set("save_blocked", core.vm.is_save_blocked());
             d.set("extra_unlocked", core.vm.global_state.is_extra_unlocked());
+            d.set("startselect_unlocked", core.vm.global_state.is_startselect_unlocked());
             d.set("preview_unlock_all", core.vm.global_state.prefs.preview_unlock_all);
             d.set("bgm_name", core.vm.audio_state().bgm_name.as_deref().unwrap_or(""));
             d.set(
@@ -984,6 +1025,7 @@ impl Cs2Runtime {
                 VmRunState::WaitingFes { .. } => "waiting_fes",
                 VmRunState::EndedToTitle => "ended_to_title",
                 VmRunState::EndedRecollection => "ended_recollection",
+                VmRunState::EndedToDaveSelect => "ended_to_dave_select",
             };
             d.set("state", state_str);
             d
@@ -996,7 +1038,6 @@ impl Cs2Runtime {
     pub fn start_recollection(&mut self, script_name: GString, kaisou_id: i64) -> Dictionary {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.tex_lru.release_all_slots();
-            self.slot_patch_cache.clear();
         }));
         let name = script_name.to_string();
         let kid = kaisou_id as i32;
@@ -1014,7 +1055,6 @@ impl Cs2Runtime {
                 core.prefetch.clear_ready();
             }
             self.tex_lru.release_all_slots();
-            self.slot_patch_cache.clear();
             let _ = self.tex_lru.purge_unused();
             true
         }))
@@ -1031,6 +1071,262 @@ impl Cs2Runtime {
                 .unwrap_or(false)
         }))
         .unwrap_or(false)
+    }
+
+    /// 进入第三部戴夫冲冲频道沙箱（`prologue_mode`: `<0` 继承 `$999`，`0` 关闭前戏，`>0` 开启前戏；锁死主线存读档与自动存档）。
+    #[func]
+    pub fn start_dave_channel(&mut self, script_name: GString, prologue_mode: i64) -> Dictionary {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.tex_lru.release_all_slots();
+        }));
+        let name = script_name.to_string();
+        let prologue_opt = if prologue_mode < 0 {
+            None
+        } else {
+            Some(prologue_mode > 0)
+        };
+        self.run_vm_op("START_DAVE_CHANNEL", move |core| {
+            core.vm.start_dave_sandbox(&name, prologue_opt)
+        })
+    }
+
+    /// 原子退出第三部戴夫频道沙箱：清零 `#540` 与 `#999`、清空舞台与视频纹理缓存并原子落盘 `global_state`。
+    #[func]
+    pub fn exit_dave_channel(&mut self) -> bool {
+        catch_unwind(AssertUnwindSafe(|| {
+            if let Some(ref mut core) = self.core {
+                core.vm.exit_dave_sandbox();
+                core.prefetch.clear_ready();
+                let _ = core.save_mgr.save_global_state(&core.vm.global_state);
+            }
+            self.tex_lru.release_all_slots();
+            let _ = self.tex_lru.purge_unused();
+            true
+        }))
+        .unwrap_or(false)
+    }
+
+    /// 查询当前是否处于第三部戴夫频道沙箱模式。
+    #[func]
+    pub fn is_dave_sandbox_mode(&self) -> bool {
+        catch_unwind(AssertUnwindSafe(|| {
+            self.core
+                .as_ref()
+                .map(|c| c.vm.is_dave_sandbox_mode())
+                .unwrap_or(false)
+        }))
+        .unwrap_or(false)
+    }
+
+    /// 查询当前会话是否禁止主线存读档与自动存档（回想沙箱或戴夫频道沙箱均返回 `true`）。
+    #[func]
+    pub fn is_save_blocked(&self) -> bool {
+        catch_unwind(AssertUnwindSafe(|| {
+            self.core
+                .as_ref()
+                .map(|c| c.vm.is_save_blocked())
+                .unwrap_or(false)
+        }))
+        .unwrap_or(false)
+    }
+
+    /// 返回第三部标题/选章界面按 `$525` 与 `$710` 计算的底图 Entry ID（`10..=13`）。
+    #[func]
+    pub fn resolve_g3_title_bg_entry(&self) -> i64 {
+        catch_unwind(AssertUnwindSafe(|| {
+            let Some(ref core) = self.core else {
+                return 10;
+            };
+            let v525 = core.vm.get_global_var(525);
+            let v710 = core.vm.get_global_var(710);
+            resolve_g3_title_bg_entry(v525, v710) as i64
+        }))
+        .unwrap_or(10)
+    }
+
+    /// 返回第三部 `startselect` 4 栏开篇选择状态（还原原版首周目 `$525==0` 仅开 `bla_001A` + 一键全解锁无损放行）。
+    #[func]
+    pub fn get_g3_start_select_info(&self) -> Dictionary {
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut d = Dictionary::new();
+            let Some(ref core) = self.core else {
+                return d;
+            };
+            let gs = &core.vm.global_state;
+            let raw_525 = core.vm.get_global_var(525);
+            let raw_710 = core.vm.get_global_var(710);
+            let unlocked_all = gs.is_startselect_unlocked();
+            d.set("unlocked", unlocked_all);
+            d.set("preview_unlock_all", gs.prefs.preview_unlock_all);
+            d.set("raw_525", raw_525 as i64);
+            d.set("raw_710", raw_710 as i64);
+            d.set(
+                "title_bg_entry",
+                resolve_g3_title_bg_entry(if unlocked_all { 1 } else { raw_525 }, raw_710) as i64,
+            );
+            let mut arr = Array::<Dictionary>::new();
+            for ch in G3_START_CHAPTERS {
+                let mut item = Dictionary::new();
+                item.set("index", ch.index as i64);
+                item.set("id", ch.id);
+                item.set("label", ch.label);
+                item.set("script_name", ch.script_name);
+                item.set("requires_clear", ch.requires_clear);
+                item.set("unlocked", !ch.requires_clear || unlocked_all);
+                item.set("btn_entry_normal", ch.btn_entry_normal as i64);
+                item.set("btn_entry_hover", ch.btn_entry_hover as i64);
+                arr.push(&item);
+            }
+            d.set("chapters", arr.to_variant());
+            d
+        }))
+        .unwrap_or_default()
+    }
+
+    /// 返回第三部 `dave_select` 戴夫频道 8 选篇目录与 31 篇前戏进度状态。
+    #[func]
+    pub fn get_g3_dave_catalog(&self) -> Dictionary {
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut d = Dictionary::new();
+            let Some(ref core) = self.core else {
+                return d;
+            };
+            let gs = &core.vm.global_state;
+            let v721 = core.vm.get_global_var(721);
+            let v722 = core.vm.get_global_var(722);
+            let v999 = core.vm.get_global_var(999);
+            d.set("prologue_enabled", v999 != 0);
+            d.set("prologue_seen_count", v722.clamp(0, 31) as i64);
+            d.set("prologue_total", 31i64);
+            d.set("raw_721", v721 as i64);
+            let mut arr = Array::<Dictionary>::new();
+            for ep in G3_DAVE_EPISODES {
+                let mut item = Dictionary::new();
+                let is_read = (v721 & (1i32 << ep.read_bit_721)) != 0;
+                item.set("index", ep.index as i64);
+                item.set("script_name", ep.script_name);
+                item.set("title", ep.title);
+                item.set("read_bit_721", ep.read_bit_721 as i64);
+                item.set("is_read", is_read);
+                item.set("unlocked", gs.is_dave_episode_unlocked(ep.unlock_predicate));
+                item.set("btn_entry_normal", ep.btn_entry_normal as i64);
+                item.set("btn_entry_hover", ep.btn_entry_hover as i64);
+                item.set("btn_entry_locked", ep.btn_entry_locked as i64);
+                item.set("read_badge_entry", ep.read_badge_entry as i64);
+                item.set("desc_text_entry", ep.desc_text_entry as i64);
+                arr.push(&item);
+            }
+            d.set("episodes", arr.to_variant());
+            d
+        }))
+        .unwrap_or_default()
+    }
+
+    /// 返回第三部 4 页签 CG 鉴赏分组元数据（`bla`/`aft`/`pro`/`dav`，共 145 组）。
+    #[func]
+    pub fn get_g3_cg_tabs(&self) -> Array<Dictionary> {
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut arr = Array::<Dictionary>::new();
+            for tab in G3_CG_TABS {
+                let mut d = Dictionary::new();
+                d.set("tab_index", tab.tab_index as i64);
+                d.set("id", tab.id);
+                d.set("label", tab.label);
+                d.set("thumb_hg3_asset", tab.thumb_hg3_asset);
+                d.set("cg_start_index", tab.cg_start_index as i64);
+                d.set("cg_count", tab.cg_count as i64);
+                d.set("pages", tab.pages as i64);
+                arr.push(&d);
+            }
+            arr
+        }))
+        .unwrap_or_default()
+    }
+
+    /// 返回第三部 `conf_progless.fes` 字节级加权攻略进度统计。
+    #[func]
+    pub fn get_g3_progress_summary(&self) -> Dictionary {
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut d = Dictionary::new();
+            let Some(ref core) = self.core else {
+                return d;
+            };
+            let gs = &core.vm.global_state;
+            let p = compute_g3_progress(&gs.global_vars);
+            d.set("unlocked_all_routes", gs.is_startselect_unlocked());
+            d.set("raw_525", core.vm.get_global_var(525) as i64);
+            d.set("main_pct", p.main_pct as i64);
+            d.set("pro_pct", p.pro_pct as i64);
+            d.set("bla_pct", p.bla_pct as i64);
+            d.set("aft_pct", p.aft_pct as i64);
+            d.set("dav_pct", p.dav_pct as i64);
+            d.set("scene_total_pct", p.scene_total_pct as i64);
+            d.set("overall_pct", p.overall_pct as i64);
+            d
+        }))
+        .unwrap_or_default()
+    }
+
+    /// 返回第三部系统语音鉴赏目录（10 位角色 × 29 事件，含 `sys_secret` 贴图索引与精确 `se_<prefix>_XXX` 试听列表）。
+    #[func]
+    pub fn get_g3_sysvoice_gallery(&self) -> Array<Dictionary> {
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut arr = Array::<Dictionary>::new();
+            for (idx, sc) in G3_SYSVOICE_CHARS.iter().enumerate() {
+                let (export_key, label) = G3_OMAKE_SYSVOICE_EXPORT_KEYS
+                    .get(idx)
+                    .copied()
+                    .unwrap_or((sc.voice_prefix, sc.display_name));
+                let mut cd = Dictionary::new();
+                cd.set("char_id", sc.char_id as i64);
+                cd.set("display_name", label);
+                cd.set("voice_prefix", sc.voice_prefix);
+                cd.set("export_key", export_key);
+                cd.set("btn_hg3_asset", "sys_secret");
+                cd.set("btn_entry_normal", 200 + idx as i64);
+                cd.set("btn_entry_hover", 230 + idx as i64);
+                cd.set("btn_entry_disabled", 260 + idx as i64);
+                cd.set("desc_text_entry", 300 + idx as i64);
+                let mut ev_arr = Array::<Dictionary>::new();
+                for ev in G3_SYSVOICE_EVENTS {
+                    let mut ed = Dictionary::new();
+                    ed.set("event_id", ev.event_id);
+                    ed.set("raw_814", ev.raw_814 as i64);
+                    let primary = format!("se_{}_{}", sc.voice_prefix, ev.default_suffix);
+                    let resolved = if let Some(ref core) = self.core {
+                        if core.vfs.exists(&format!("se/{primary}.ogg"))
+                            || core.vfs.exists(&format!("{primary}.ogg"))
+                        {
+                            primary
+                        } else if ev.event_id == "voltest" {
+                            // G3 原盘 se.int 仅含 asa/kaz 的 _022；其余 8 位角色优先回退至 conf_sound.fes 音量测试音 *_se_01 或 _023
+                            let fb1 = format!("{}_se_01", sc.voice_prefix);
+                            let fb2 = format!("se_{}_023", sc.voice_prefix);
+                            if core.vfs.exists(&format!("pcm/{fb1}.ogg"))
+                                || core.vfs.exists(&format!("se/{fb1}.ogg"))
+                                || core.vfs.exists(&format!("{fb1}.ogg"))
+                            {
+                                fb1
+                            } else if core.vfs.exists(&format!("se/{fb2}.ogg")) {
+                                fb2
+                            } else {
+                                primary
+                            }
+                        } else {
+                            primary
+                        }
+                    } else {
+                        primary
+                    };
+                    ed.set("asset_name", resolved.as_str());
+                    ev_arr.push(&ed);
+                }
+                cd.set("events", ev_arr.to_variant());
+                arr.push(&cd);
+            }
+            arr
+        }))
+        .unwrap_or_default()
     }
 
     /// 帧步进入口：推进 VM 定时等待/Skip 与转场，返回批处理增量 Delta。
@@ -1132,8 +1428,9 @@ impl Cs2Runtime {
                 "sys_mwnd",
                 &[
                     0, 1, 2, 3, 10, 11, 13, 600,
-                    100, 101, 102, 103, 104, 105, 106, 107,
-                    200, 201, 202, 203, 204, 205, 206, 207,
+                    100, 101, 102, 103, 104, 105, 106, 107, 108,
+                    200, 201, 202, 203, 204, 205, 206, 207, 208,
+                    300, 301, 302, 303, 304, 305, 306, 307, 308,
                 ],
             )
             .unwrap_or_default();
@@ -1223,9 +1520,13 @@ impl Cs2Runtime {
             d.set("click_w", click_w);
             d.set("click_h", click_h);
 
-            // 同步下发 sys_mwnd.hg3 按钮三态原厂几何元数据（100..107 / 200..207），供三部曲 0 硬编码贴边热区与零裁切显示
+            // 同步下发 sys_mwnd.hg3 按钮三态原厂几何元数据（100..108 / 200..208 / 300..308），支持 G3 第 9 键 _SYS_SAVE
             let mut btn_meta = Dictionary::new();
-            for eid in [100, 101, 102, 103, 104, 105, 106, 107, 200, 201, 202, 203, 204, 205, 206, 207] {
+            for eid in [
+                100, 101, 102, 103, 104, 105, 106, 107, 108,
+                200, 201, 202, 203, 204, 205, 206, 207, 208,
+                300, 301, 302, 303, 304, 305, 306, 307, 308,
+            ] {
                 if let Some(m) = entries.get(&eid) {
                     let mut bd = Dictionary::new();
                     bd.set("x", m.offset_x as i64);
@@ -1236,6 +1537,8 @@ impl Cs2Runtime {
                 }
             }
             d.set("btn_metrics", btn_meta.to_variant());
+            d.set("btn_count", if entries.contains_key(&108) { 9i64 } else { 8i64 });
+            d.set("has_hmwnd", core.vfs.exists("image/sys_hmwnd.hg3"));
             d
         }))
         .unwrap_or_else(|_| {
@@ -1434,10 +1737,10 @@ impl Cs2Runtime {
                 .core
                 .as_mut()
                 .ok_or_else(|| "引擎尚未初始化".to_string())?;
-            if core.vm.is_recollection_mode() {
+            if core.vm.is_save_blocked() {
                 return Ok(Err((
                     "RECOLLECTION_SAVE_BLOCKED",
-                    "回想模式下禁止存档".to_string(),
+                    "回想或戴夫频道模式下禁止存档".to_string(),
                 )));
             }
             if slot_index < 0 || slot_index > 255 {
@@ -1493,7 +1796,7 @@ impl Cs2Runtime {
         let blocked = catch_unwind(AssertUnwindSafe(|| {
             self.core
                 .as_ref()
-                .map(|c| c.vm.is_recollection_mode())
+                .map(|c| c.vm.is_save_blocked())
                 .unwrap_or(false)
         }))
         .unwrap_or(false);
@@ -1908,7 +2211,7 @@ impl Cs2Runtime {
             let Some(ref core) = self.core else {
                 return false;
             };
-            if core.vm.is_recollection_mode() {
+            if core.vm.is_save_blocked() {
                 return false;
             }
             let Some(ref key) = core.vm.global_state.latest_auto_slot else {
@@ -2091,83 +2394,12 @@ impl Cs2Runtime {
         .flatten()
     }
 
-    /// 为活跃立绘槽位获取极小眼眨/口型独立子贴片（避免整张立绘重合成），随槽位释放自动销毁。
-    #[func]
-    pub fn acquire_sprite_anim_patches(
-        &mut self,
-        slot_key: GString,
-        asset_spec: GString,
-        bbox_x: i64,
-        bbox_y: i64,
-    ) -> Dictionary {
-        let slot_s = slot_key.to_string();
-        let spec_s = asset_spec.to_string();
-        let bx = bbox_x as i32;
-        let by = bbox_y as i32;
-        let res = catch_unwind(AssertUnwindSafe(|| -> Result<Dictionary, String> {
-            let core = self
-                .core
-                .as_ref()
-                .ok_or_else(|| "引擎尚未初始化".to_string())?;
-            self.slot_patch_cache.remove(&slot_s);
-            let patches = decode_sprite_anim_patches(&core.vfs, &spec_s, bx, by);
-            let mut held_textures: Vec<Gd<ImageTexture>> = Vec::new();
-
-            let mut out = Dictionary::new();
-            out.set("ok", true);
-
-            if let Some(bp) = patches.blink_patch {
-                if let Some(tex) = upload_rgba_and_drop_cpu(bp.width, bp.height, bp.rgba) {
-                    held_textures.push(tex.clone());
-                    let mut bd = Dictionary::new();
-                    bd.set("patch_name", bp.patch_name.as_str());
-                    bd.set("local_x", bp.local_x as i64);
-                    bd.set("local_y", bp.local_y as i64);
-                    bd.set("width", bp.width as i64);
-                    bd.set("height", bp.height as i64);
-                    bd.set("texture", tex.to_variant());
-                    out.set("blink", bd.to_variant());
-                }
-            }
-
-            let mut lip_arr = Array::<Dictionary>::new();
-            for lp in patches.lip_patches {
-                if let Some(tex) = upload_rgba_and_drop_cpu(lp.width, lp.height, lp.rgba) {
-                    held_textures.push(tex.clone());
-                    let mut ld = Dictionary::new();
-                    ld.set("patch_name", lp.patch_name.as_str());
-                    ld.set("local_x", lp.local_x as i64);
-                    ld.set("local_y", lp.local_y as i64);
-                    ld.set("width", lp.width as i64);
-                    ld.set("height", lp.height as i64);
-                    ld.set("texture", tex.to_variant());
-                    lip_arr.push(&ld);
-                }
-            }
-            out.set("lips", lip_arr.to_variant());
-
-            if !held_textures.is_empty() {
-                self.slot_patch_cache.insert(slot_s, held_textures);
-            }
-            Ok(out)
-        }));
-        match res {
-            Ok(Ok(d)) => d,
-            _ => {
-                let mut d = Dictionary::new();
-                d.set("ok", false);
-                d
-            }
-        }
-    }
-
     /// 释放指定舞台 Slot 对纹理的引用（超大 CG `non_lru == true` 在 `ref_count == 0` 时立即销毁）。
     #[func]
     pub fn release_slot_texture(&mut self, slot_key: GString) {
         let s = slot_key.to_string();
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.tex_lru.release_slot(&s);
-            self.slot_patch_cache.remove(&s);
         }));
     }
 
@@ -2249,8 +2481,8 @@ impl Cs2Runtime {
 
     fn post_process_delta(&mut self, delta: VmTickDelta) -> Dictionary {
         if let Some(ref mut core) = self.core {
-            // 1. 分支挂起自动写入 Auto-Save 槽（回想沙箱下强制跳过，严防串档）
-            if delta.auto_save_requested && !core.vm.is_recollection_mode() {
+            // 1. 分支挂起自动写入 Auto-Save 槽（回想与戴夫沙箱下强制跳过，严防串档）
+            if delta.auto_save_requested && !core.vm.is_save_blocked() {
                 let idx = core.vm.global_state.next_auto_index % (core.profile.slots_per_page as u8);
                 let slot_id = SaveSlotId::Auto { slot: idx };
                 let data = core.vm.export_save_data(slot_id.key());
@@ -2265,14 +2497,12 @@ impl Cs2Runtime {
             for removed_key in &delta.stage_delta.removed {
                 let id_s = removed_key.id_string();
                 self.tex_lru.release_slot(&id_s);
-                self.slot_patch_cache.remove(&id_s);
             }
             let committed = &core.vm.stage().committed;
             for bound_slot in self.tex_lru.bound_slot_keys() {
                 if let Some(lk) = LayerKey::from_id_string(&bound_slot) {
                     if !committed.contains_key(&lk) {
                         self.tex_lru.release_slot(&bound_slot);
-                        self.slot_patch_cache.remove(&bound_slot);
                     }
                 }
             }
@@ -2470,6 +2700,10 @@ fn delta_to_godot_dict(delta: &VmTickDelta, chapter_title: &str) -> Dictionary {
         "is_meswnd02",
         !delta.novel_mode && delta.window_mode.eq_ignore_ascii_case("meswnd02"),
     );
+    d.set(
+        "is_hmwnd",
+        !delta.novel_mode && delta.window_mode.eq_ignore_ascii_case("meswnd_h"),
+    );
     d.set("frame_visible", delta.frame_visible);
     d.set("is_current_read", delta.is_current_read);
     d.set("auto_save_requested", delta.auto_save_requested);
@@ -2531,6 +2765,7 @@ fn delta_to_godot_dict(delta: &VmTickDelta, chapter_title: &str) -> Dictionary {
         }
         Some(VmRunState::EndedToTitle) => d.set("state", "ended_to_title"),
         Some(VmRunState::EndedRecollection) => d.set("state", "ended_recollection"),
+        Some(VmRunState::EndedToDaveSelect) => d.set("state", "ended_to_dave_select"),
     }
 
     // 富文本 IR spans
@@ -2667,6 +2902,7 @@ fn delta_to_godot_dict(delta: &VmTickDelta, chapter_title: &str) -> Dictionary {
 
 fn eyecatch_to_dict(ec: &EyecatchDelta) -> Dictionary {
     let mut d = Dictionary::new();
+    d.set("style", ec.style.as_str());
     d.set("kind", ec.kind.as_str());
     d.set("bg_name", ec.bg_name.as_str());
     d.set("minute", ec.minute as i64);
@@ -2674,6 +2910,8 @@ fn eyecatch_to_dict(ec: &EyecatchDelta) -> Dictionary {
     d.set("day", ec.day as i64);
     d.set("month", ec.month as i64);
     d.set("year", ec.year as i64);
+    d.set("bg_overlay_id", ec.bg_overlay_id as i64);
+    d.set("year_display", ec.year_display as i64);
     d.set("place_id", ec.place_id as i64);
     d.set("card_index", ec.card_index as i64);
     d.set("se_name", ec.se_name.as_deref().unwrap_or(""));
@@ -2770,6 +3008,8 @@ fn layer_slot_to_dict(slot_key: &str, st: &LayerSlotState) -> Dictionary {
     d.set("asset", st.asset.as_str());
     d.set("x", st.x as i64);
     d.set("y", st.y as i64);
+    d.set("base_x", st.base_x as i64);
+    d.set("base_y", st.base_y as i64);
     d.set("scale_x", st.scale_x as f64);
     d.set("scale_y", st.scale_y as f64);
     d.set("rot_deg", st.rot_deg as f64);
@@ -2799,6 +3039,17 @@ fn layer_slot_to_dict(slot_key: &str, st: &LayerSlotState) -> Dictionary {
     }
     if let Some(ref vid) = st.video_asset {
         d.set("video_asset", vid.as_str());
+    }
+    d.set("video_playing", st.video_playing);
+    d.set("video_loop", st.video_loop);
+    if let Some([cx, cy, cw, ch]) = st.clip_rect {
+        d.set("has_clip_rect", true);
+        d.set("clip_x", cx as f64);
+        d.set("clip_y", cy as f64);
+        d.set("clip_w", cw as f64);
+        d.set("clip_h", ch as f64);
+    } else {
+        d.set("has_clip_rect", false);
     }
     d
 }

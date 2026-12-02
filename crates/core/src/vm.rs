@@ -23,7 +23,7 @@ use crate::expr::{
     parse_var_assignment, split_if_statement, AssignOp,
 };
 use crate::kif::normalize_vfs_path;
-use crate::profile::{GameId, GameProfile};
+use crate::profile::{translate_g3_chapter_title, GameId, GameProfile};
 use crate::richtext::{expand_str_vars, parse_cs2_richtext, RichText, TextSpan};
 use crate::save::{
     now_unix_secs, CallFrame, ChoiceOption, GlobalState, SaveSlotData, SAVE_SCHEMA_VERSION,
@@ -56,21 +56,46 @@ pub mod dirty_flags {
     pub const ENDED: u32 = 1 << 8;
 }
 
-/// VM 运行会话模式（区分主线剧情与 Extra `#900` 回想沙箱）。
+/// VM 运行会话模式（区分主线剧情、Extra `#900/#540` 回想沙箱与第三部戴夫冲冲频道沙箱）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionMode {
     /// 正常主线游玩会话（允许 Save/Load/Q.Save/Auto-Save）。
     Normal,
-    /// Extra 场景回想沙箱会话（注入沙箱 `#900`，强制硬锁全部存盘，退出原子清理）。
+    /// Extra 场景回想沙箱会话（注入沙箱 `#900`/`#540`，强制硬锁全部存盘，退出原子清理）。
     Recollection { kaisou_id: i32 },
+    /// 第三部戴夫冲冲频道沙箱（播放 31 篇前戏 `$999` 与 8 篇特辑期间锁死主线存读档与自动存档，退出原子清零 `#540`/`#999` 与舞台）。
+    DaveSandbox,
+}
+
+/// Eyecatch 过场演出样式枚举（按作品解耦 576p `eyecatch.hg3` 与 720p `sys_eyecatch.hg3`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum EyecatchStyle {
+    /// 第一/二部 576p 过场样式（`eyecatch.hg3`，含 `se906`）。
+    #[default]
+    Grisaia12,
+    /// 第三部 720p 过场样式（`sys_eyecatch.hg3`，无 `se906`，兼容 `$154<0` 切换 `img_bgi[1]` ID `0/1` 及 `$154>=1000` 年份公式）。
+    Grisaia3,
+}
+
+impl EyecatchStyle {
+    /// 转为稳定小写字符串标识供 Godot 表现层分发。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Grisaia12 => "grisaia12",
+            Self::Grisaia3 => "grisaia3",
+        }
+    }
 }
 
 /// 强类型 Eyecatch 过场演出语义指令（对应 `fesjs eyecatch02` / `eyecatch` / `eyecatch_no_se`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EyecatchDelta {
+    /// 过场渲染样式枚举（`Grisaia12` vs `Grisaia3`）。
+    #[serde(default)]
+    pub style: EyecatchStyle,
     /// 过场变体：`"eyecatch02"` / `"eyecatch"` / `"eyecatch_no_se"`。
     pub kind: String,
-    /// `$str50` 背景资产名（如 `"BG13"`，仅 `eyecatch02` 使用）。
+    /// `$str50` 背景资产名（如 `"BG13"`）。
     pub bg_name: String,
     /// `#150` 分钟（`>=60` 显示连字符占位）。
     pub minute: i32,
@@ -80,13 +105,19 @@ pub struct EyecatchDelta {
     pub day: i32,
     /// `#153` 月。
     pub month: i32,
-    /// `#154` 年份后两位（如 `11` -> `2011`）。
+    /// `#154` 原始年份值（G3 可能 `<0` 表示切 `img_bgi[1]=0`，或 `>=1000` 表示四位年份公式）。
     pub year: i32,
-    /// `#155` 地点编号（对应 `eyecatch.hg3` `1000 + place_id`）。
+    /// G3 `sys_eyecatch.hg3` `img_bgi[1]` 覆盖图 ID（`$154 < 0` 时为 `0`，否则为 `1`）。
+    #[serde(default)]
+    pub bg_overlay_id: i32,
+    /// 规范化非负显示年份（`year.abs()`，支持 `$154 >= 1000` 公式）。
+    #[serde(default)]
+    pub year_display: i32,
+    /// `#155` 地点编号（对应 `eyecatch.hg3` / `sys_eyecatch.hg3` `1000 + place_id`）。
     pub place_id: i32,
     /// `eyecatch` / `eyecatch_no_se` 随机卡片索引（`0..=5`）。
     pub card_index: i32,
-    /// 可选转场音效名（`eyecatch` 为 `Some("se906")`，其余为 `None`）。
+    /// 可选转场音效名（G1/G2 `eyecatch` 为 `Some("se906")`，G3 与其余变体为 `None`）。
     pub se_name: Option<String>,
 }
 
@@ -124,6 +155,8 @@ pub enum VmRunState {
     EndedToTitle,
     /// 回想沙箱自然播完（命中 `end_of_kaisou` 或脚本结尾），原子清理后返回 Extra 回想列表。
     EndedRecollection,
+    /// 第三部戴夫频道命中 `Go_DaveSelect`（`#540=301` + `title`），原子清理 `#540` 与舞台后直跳 720p 戴夫 8 选篇页。
+    EndedToDaveSelect,
 }
 
 /// 履历单条记录。
@@ -394,6 +427,12 @@ impl CatSceneVm {
         !self.novel_mode && self.active_view.eq_ignore_ascii_case("meswnd02")
     }
 
+    /// 判断当前是否处于第三部 H 场景专属对话框模式（`view 1 meswnd_h` -> `sys_hmwnd.hg3`）。
+    #[inline]
+    pub fn is_hmwnd(&self) -> bool {
+        !self.novel_mode && self.active_view.eq_ignore_ascii_case("meswnd_h")
+    }
+
     /// 读取持久全局整型变量（未设置返回 `0`，供 UI 读取 `$1001`、`$710..718`、`$716`、`$525` 等）。
     pub fn get_global_var(&self, var_index: usize) -> i32 {
         self.global_state
@@ -412,7 +451,7 @@ impl CatSceneVm {
         true
     }
 
-    /// 返回当前会话模式（主线 vs `#900` 回想沙箱）。
+    /// 返回当前会话模式（主线 vs `#900` 回想沙箱 vs 第三部戴夫频道沙箱）。
     pub fn session_mode(&self) -> SessionMode {
         self.session_mode
     }
@@ -423,12 +462,27 @@ impl CatSceneVm {
         matches!(self.session_mode, SessionMode::Recollection { .. })
     }
 
+    /// 判断当前是否处于第三部戴夫冲冲频道沙箱模式。
+    #[inline]
+    pub fn is_dave_sandbox_mode(&self) -> bool {
+        matches!(self.session_mode, SessionMode::DaveSandbox)
+    }
+
+    /// 判断当前会话是否禁止主线存读档与自动存档（Extra 回想沙箱与第三部戴夫频道沙箱均硬锁）。
+    #[inline]
+    pub fn is_save_blocked(&self) -> bool {
+        matches!(
+            self.session_mode,
+            SessionMode::Recollection { .. } | SessionMode::DaveSandbox
+        )
+    }
+
     #[inline]
     fn ended_state(&self) -> VmRunState {
-        if self.is_recollection_mode() {
-            VmRunState::EndedRecollection
-        } else {
-            VmRunState::EndedToTitle
+        match self.session_mode {
+            SessionMode::Recollection { .. } => VmRunState::EndedRecollection,
+            SessionMode::DaveSandbox => VmRunState::EndedToDaveSelect,
+            SessionMode::Normal => VmRunState::EndedToTitle,
         }
     }
 
@@ -520,6 +574,7 @@ impl CatSceneVm {
             VmRunState::WaitingChoice { .. }
                 | VmRunState::EndedToTitle
                 | VmRunState::EndedRecollection
+                | VmRunState::EndedToDaveSelect
                 | VmRunState::Idle
         ) {
             return Ok(self.make_empty_delta());
@@ -539,6 +594,7 @@ impl CatSceneVm {
                 | VmRunState::WaitingMovie { .. }
                 | VmRunState::EndedToTitle
                 | VmRunState::EndedRecollection
+                | VmRunState::EndedToDaveSelect
                 | VmRunState::Idle => break,
                 _ => self.advance_user_click()?,
             };
@@ -549,6 +605,7 @@ impl CatSceneVm {
                     | VmRunState::WaitingMovie { .. }
                     | VmRunState::EndedToTitle
                     | VmRunState::EndedRecollection
+                    | VmRunState::EndedToDaveSelect
                     | VmRunState::Idle
             ) {
                 break;
@@ -579,10 +636,10 @@ impl CatSceneVm {
         Ok(last_delta)
     }
 
-    /// 按 Profile 的 `global_var_ranges` 透明读取 `#var`（回想沙箱下全部全局号段由独立阴影表接管，绝不污染全局状态）。
+    /// 按 Profile 的 `global_var_ranges` 透明读取 `#var`（回想与戴夫沙箱下全局号段由独立阴影表接管，绝不污染主线全局状态）。
     pub fn get_var(&self, idx: usize) -> i32 {
         if self.profile.is_global_var(idx) {
-            if self.is_recollection_mode() {
+            if self.is_save_blocked() {
                 self.recollection_global_vars.get(&idx).copied().unwrap_or(0)
             } else {
                 self.global_state.global_vars.get(&idx).copied().unwrap_or(0)
@@ -592,13 +649,24 @@ impl CatSceneVm {
         }
     }
 
-    /// 按 Profile 的 `global_var_ranges` 透明写入 `#var`（回想沙箱下全部全局号段写入阴影表，绝不污染 `global_state`）。
+    /// 按 Profile 的 `global_var_ranges` 透明写入 `#var`：
+    /// - 回想沙箱：全部写入阴影表，绝不污染 `global_state`；
+    /// - 戴夫沙箱：隔离写入阴影表，仅放行戴夫进度变量 `#721`（8 篇已读位掩码）与 `#722`（31 篇前戏进度）同步回 `global_state`。
     pub fn set_var(&mut self, idx: usize, value: i32) {
         if self.profile.is_global_var(idx) {
-            if self.is_recollection_mode() {
-                self.recollection_global_vars.insert(idx, value);
-            } else {
-                self.global_state.global_vars.insert(idx, value);
+            match self.session_mode {
+                SessionMode::Recollection { .. } => {
+                    self.recollection_global_vars.insert(idx, value);
+                }
+                SessionMode::DaveSandbox => {
+                    self.recollection_global_vars.insert(idx, value);
+                    if idx == 721 || idx == 722 {
+                        self.global_state.global_vars.insert(idx, value);
+                    }
+                }
+                SessionMode::Normal => {
+                    self.global_state.global_vars.insert(idx, value);
+                }
             }
         } else {
             self.local_vars.insert(idx, value);
@@ -636,8 +704,8 @@ impl CatSceneVm {
         self.session_mode = SessionMode::Recollection { kaisou_id: kid };
         self.recollection_global_vars = self.global_state.global_vars.clone();
         self.recollection_global_vars.insert(900, kid);
-        // 第二部回想脚本（如 `yuj_h01`/`sac_001h`）使用 `#540` 判定 `end_of_kaisou 1`（`omake_scene`: `0..=39`，`omake_hscene`: `100..=107`）
-        if self.profile.game_id == GameId::Grisaia2 {
+        // 第二/三部回想脚本（如 `yuj_h01`/`sac_001h`/`dav_001`/`BLAOP1`）使用 `#540` 判定 `end_of_kaisou 1`
+        if matches!(self.profile.game_id, GameId::Grisaia2 | GameId::Grisaia3) {
             self.recollection_global_vars.insert(540, kaisou_id);
         }
         self.reset_ephemeral_session_state();
@@ -649,6 +717,39 @@ impl CatSceneVm {
     pub fn exit_recollection(&mut self) {
         self.session_mode = SessionMode::Normal;
         self.recollection_global_vars.clear();
+        self.reset_ephemeral_session_state();
+        self.current_script = None;
+        self.pc = 0;
+    }
+
+    /// 进入第三部戴夫冲冲频道沙箱（复用回想沙箱隔离架构，锁死主线存读档与自动存档）。
+    ///
+    /// - `script_name`: `"dav_op"` / `"dav_loop"` / `"dav_001"`..`"dav_008"` / `"davadv_001"`..`"davadv_031"`；
+    /// - `prologue_enabled`: 若指定 `Some(flag)` 则设置沙箱 `#999`（`true -> 1`, `false -> 0`），否则继承当前 `global_state` 中的 `#999`。
+    pub fn start_dave_sandbox(
+        &mut self,
+        script_name: &str,
+        prologue_enabled: Option<bool>,
+    ) -> Result<VmTickDelta> {
+        self.session_mode = SessionMode::DaveSandbox;
+        self.recollection_global_vars = self.global_state.global_vars.clone();
+        self.recollection_global_vars.insert(540, -1);
+        self.recollection_global_vars.insert(900, 0);
+        if let Some(enabled) = prologue_enabled {
+            let v = if enabled { 1 } else { 0 };
+            self.recollection_global_vars.insert(999, v);
+        }
+        self.reset_ephemeral_session_state();
+        self.load_script_into_current(script_name, 0)?;
+        self.run_until_yield()
+    }
+
+    /// 原子退出第三部戴夫频道沙箱：清零 `#540` 与 `#999`、清空沙箱阴影表、清空舞台（含视频槽）与音频状态，防串档或误回标题。
+    pub fn exit_dave_sandbox(&mut self) {
+        self.session_mode = SessionMode::Normal;
+        self.recollection_global_vars.clear();
+        self.global_state.global_vars.insert(540, 0);
+        self.global_state.global_vars.insert(999, 0);
         self.reset_ephemeral_session_state();
         self.current_script = None;
         self.pc = 0;
@@ -770,7 +871,8 @@ impl CatSceneVm {
             }
             VmRunState::WaitingChoice { .. }
             | VmRunState::EndedToTitle
-            | VmRunState::EndedRecollection => {
+            | VmRunState::EndedRecollection
+            | VmRunState::EndedToDaveSelect => {
                 return Ok(self.make_empty_delta());
             }
             VmRunState::Idle => {}
@@ -1047,13 +1149,20 @@ impl CatSceneVm {
             let head = toks[0].to_ascii_lowercase();
             if matches!(head.as_str(), "bg" | "cg" | "eg" | "fg" | "fw") {
                 if toks[1].chars().all(|c| c.is_ascii_digit()) {
-                    let asset = toks[2].trim();
+                    let mut asset = toks[2].trim().to_string();
+                    for cont in &toks[3..] {
+                        if cont.starts_with(',') {
+                            asset.push_str(cont.trim());
+                        } else {
+                            break;
+                        }
+                    }
                     if !asset.is_empty()
                         && !asset.starts_with('$')
                         && !is_layer_subcommand(&asset.to_ascii_lowercase())
                         && seen.insert(asset.to_ascii_lowercase())
                     {
-                        out.push(asset.to_string());
+                        out.push(asset);
                     }
                 }
             }
@@ -1383,6 +1492,9 @@ impl CatSceneVm {
                 });
                 delta.dirty_mask |= dirty_flags::AUDIO;
             }
+        } else {
+            // 无语音句清空当前句重播槽，使 HUD 喇叭图标随每句状态动态置灰
+            self.audio.last_voice_name = None;
         }
 
         // 记录履历（仅非空文本）
@@ -1743,8 +1855,13 @@ impl CatSceneVm {
                 };
                 // 挂起前压入回退快照并请求自动存档
                 self.push_rollback_snapshot();
-                delta.dirty_mask |= dirty_flags::CHOICES | dirty_flags::AUTO_SAVE;
-                delta.auto_save_requested = true;
+                if self.is_save_blocked() {
+                    delta.dirty_mask |= dirty_flags::CHOICES;
+                    delta.auto_save_requested = false;
+                } else {
+                    delta.dirty_mask |= dirty_flags::CHOICES | dirty_flags::AUTO_SAVE;
+                    delta.auto_save_requested = true;
+                }
                 Ok(true)
             }
 
@@ -1765,24 +1882,37 @@ impl CatSceneVm {
                         let sd = self.stage.commit(None, false);
                         merge_stage_delta(delta, sd);
                     }
-                    let card_index = if name_lo == "eyecatch02" {
+                    let is_g3 = self.profile.game_id == GameId::Grisaia3;
+                    let style = if is_g3 {
+                        EyecatchStyle::Grisaia3
+                    } else {
+                        EyecatchStyle::Grisaia12
+                    };
+                    let card_index = if is_g3 || name_lo == "eyecatch02" {
                         0
                     } else {
                         (self.rng.next_u32() % 6) as i32
                     };
-                    let se_name = if name_lo == "eyecatch" {
+                    // 实盘 `eyecatch.fes`：G3 全作 106 次 `fesjs eyecatch` 均走 720p `sys_eyecatch.hg3` 且无 `se906`
+                    let se_name = if !is_g3 && name_lo == "eyecatch" {
                         Some("se906".to_string())
                     } else {
                         None
                     };
+                    let raw_year = self.get_var(154);
+                    let bg_overlay_id = if raw_year < 0 { 0 } else { 1 };
+                    let year_display = raw_year.abs();
                     let spec = EyecatchDelta {
+                        style,
                         kind: name_lo,
                         bg_name: self.get_str(50).trim().to_string(),
                         minute: self.get_var(150),
                         hour: self.get_var(151),
                         day: self.get_var(152),
                         month: self.get_var(153),
-                        year: self.get_var(154),
+                        year: raw_year,
+                        bg_overlay_id,
+                        year_display,
                         place_id: self.get_var(155),
                         card_index,
                         se_name,
@@ -1806,8 +1936,13 @@ impl CatSceneVm {
             "str" => {
                 if let Some((idx, val)) = parse_str_command_preserving_spaces(line) {
                     let expanded = expand_str_vars(&val, &self.str_vars);
-                    let trimmed = expanded.trim().to_string();
+                    let mut trimmed = expanded.trim().to_string();
                     if idx == 155 && !trimmed.is_empty() {
+                        if self.profile.game_id == GameId::Grisaia3 {
+                            if let Some(zh) = translate_g3_chapter_title(&trimmed) {
+                                trimmed = zh.to_string();
+                            }
+                        }
                         self.chapter_title = trimmed.clone();
                     }
                     self.str_vars.insert(idx, trimmed);
@@ -1817,8 +1952,13 @@ impl CatSceneVm {
             "scene" => {
                 let raw_title = strip_outer_ascii_quotes(line[5..].trim());
                 let expanded = expand_str_vars(raw_title, &self.str_vars);
-                let trimmed = expanded.trim().to_string();
+                let mut trimmed = expanded.trim().to_string();
                 if !trimmed.is_empty() {
+                    if self.profile.game_id == GameId::Grisaia3 {
+                        if let Some(zh) = translate_g3_chapter_title(&trimmed) {
+                            trimmed = zh.to_string();
+                        }
+                    }
                     self.chapter_title = trimmed;
                 }
                 Ok(false)
@@ -1852,6 +1992,20 @@ impl CatSceneVm {
                 }
             }
             "title" => {
+                // 第三部戴夫频道 `Go_DaveSelect.cst` 专属钩子：`#540 = 301` + `title` -> 原子清零 `#540` 与舞台，直跳 720p 选篇页（回想沙箱除外）
+                if self.profile.game_id == GameId::Grisaia3
+                    && !self.is_recollection_mode()
+                    && self.get_var(540) == 301
+                {
+                    self.set_var(540, 0);
+                    self.global_state.global_vars.insert(540, 0);
+                    self.stage.staging.clear();
+                    let sd = self.stage.commit(None, true);
+                    merge_stage_delta(delta, sd);
+                    self.run_state = VmRunState::EndedToDaveSelect;
+                    delta.dirty_mask |= dirty_flags::ENDED;
+                    return Ok(true);
+                }
                 self.run_state = self.ended_state();
                 delta.dirty_mask |= dirty_flags::ENDED;
                 Ok(true)
@@ -2005,6 +2159,7 @@ impl CatSceneVm {
                     SessionMode::Recollection { .. } => {
                         kaisou_flag == target || (target != 40 && kaisou_flag != 0)
                     }
+                    SessionMode::DaveSandbox => false,
                     SessionMode::Normal => kaisou_flag == target && kaisou_flag != 0,
                 };
                 if should_end {
@@ -2155,7 +2310,19 @@ impl CatSceneVm {
         }
 
         // 图像/纯色加载命令：`<group> <slot> <asset|$color> [x] [y] [flags...]`
-        let asset_token = args[1].clone();
+        // 兼容原盘脚本差分列表误插空格笔误（如 `bla_017E.cst[806]`: `fw 0 Tmir01f,2,0,3,3 ,1 0 443 0`），
+        // 通用合并后续以 `,` 开头的续接 token，避免坐标参数错位。
+        let mut asset_token = args[1].clone();
+        let mut rest_offset = 0usize;
+        while let Some(next_tok) = rest.get(rest_offset) {
+            if next_tok.starts_with(',') {
+                asset_token.push_str(next_tok);
+                rest_offset += 1;
+            } else {
+                break;
+            }
+        }
+        let rest = &rest[rest_offset..];
         let solid_color = parse_cs2_color_hex(&asset_token);
         let (x, y, solid_rect) = if let Some(argb) = solid_color {
             let w = rest
@@ -2224,6 +2391,44 @@ impl CatSceneVm {
         } else {
             None
         };
+
+        // 第三部 `kx2.int` 分屏 3D 网格宽容适配：`half_planeL/R`、`str3_planeL/R/C` 注入廉价矩形 `clip_rect`（防分屏穿帮），
+        // `delt_planeL/R` 宽容消费不报错，且均不作为缺失 `.hg3` 贴图下发。
+        if group == LayerGroup::Pl && solid_rect.is_none() {
+            let mesh_lo = asset_token.trim().to_ascii_lowercase();
+            let sw = self.profile.screen_width as f32;
+            let sh = self.profile.screen_height as f32;
+            let split_clip: Option<Option<[f32; 4]>> = match mesh_lo.as_str() {
+                "half_planel" => Some(Some([0.0, 0.0, sw * 0.5, sh])),
+                "half_planer" => Some(Some([sw * 0.5, 0.0, sw * 0.5, sh])),
+                "str3_planel" => Some(Some([0.0, 0.0, (400.0 * sw / 1280.0).round(), sh])),
+                "str3_planer" => {
+                    let x0 = (880.0 * sw / 1280.0).round();
+                    Some(Some([x0, 0.0, (sw - x0).max(1.0), sh]))
+                }
+                "str3_planec" => {
+                    let x0 = (400.0 * sw / 1280.0).round();
+                    let w = (480.0 * sw / 1280.0).round();
+                    Some(Some([x0, 0.0, w, sh]))
+                }
+                "delt_planel" | "delt_planer" => Some(None),
+                _ => None,
+            };
+            if let Some(clip_opt) = split_clip {
+                for s in slots {
+                    let key = LayerKey::new(LayerGroup::Pl, s);
+                    let (def_x, def_y, bx, by) = self.stage.plane_default_geometry(s);
+                    let mut st = LayerSlotState::new(LayerGroup::Pl, s, String::new());
+                    st.x = if rest.is_empty() { def_x } else { x };
+                    st.y = if rest.len() < 2 { def_y } else { y };
+                    st.base_x = bx;
+                    st.base_y = by;
+                    st.clip_rect = clip_opt;
+                    self.stage.stage_upsert(key, st);
+                }
+                return Ok(false);
+            }
+        }
 
         for s in slots {
             let key = LayerKey::new(group, s);
@@ -2305,7 +2510,7 @@ impl CatSceneVm {
                     }
                 }
             }
-            "fade" | "m2fade" => {
+            "fade" | "m2fade" | "fade2" => {
                 // fade <frames> <from_alpha> <to_alpha>
                 let frames = rest
                     .first()
@@ -2531,8 +2736,37 @@ impl CatSceneVm {
             "video" => {
                 if let Some(vname) = rest.first() {
                     if let Some(st) = self.stage.stage_get_mut(key) {
+                        st.asset.clear();
                         st.video_asset = Some(vname.clone());
+                        st.video_playing = false;
+                        st.video_loop = false;
                     }
+                }
+            }
+            "vcom" => {
+                let sub_cmd = rest
+                    .first()
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                match sub_cmd.as_str() {
+                    "play" => {
+                        let loop_arg = rest
+                            .get(1)
+                            .and_then(|s| eval_i32(s, &|i| self.get_var(i), 1).ok())
+                            .unwrap_or(1);
+                        if let Some(st) = self.stage.stage_get_mut(key) {
+                            st.video_playing = true;
+                            st.video_loop = loop_arg < 0;
+                        }
+                    }
+                    "stop" => {
+                        if let Some(st) = self.stage.stage_get_mut(key) {
+                            st.video_playing = false;
+                            st.video_loop = false;
+                            st.video_asset = None;
+                        }
+                    }
+                    _ => {}
                 }
             }
             "color" => {
@@ -2943,8 +3177,8 @@ impl CatSceneVm {
                     }
                 }
             }
-            // 其余动态圆弧/残影/光栅/视频控制等均安全消费
-            "arc" | "pend" | "mcpend" | "after" | "vram" | "vcom" | "raster" | "raster_x"
+            // 其余动态圆弧/残影/光栅等均安全消费
+            "arc" | "pend" | "mcpend" | "after" | "vram" | "raster" | "raster_x"
             | "bmode" | "delay" => {}
             _ => {}
         }
@@ -3229,6 +3463,7 @@ fn is_layer_subcommand(s: &str) -> bool {
         s,
         "blend"
             | "fade"
+            | "fade2"
             | "m2fade"
             | "mcfade"
             | "pos"

@@ -16,6 +16,14 @@ pub use crate::profile_g2::{
     G2_MOVIES, G2_RECOLLECTIONS, G2_SHORT_STORIES, G2_SPLASH_ASSETS, G2_SYSVOICE_CHARS,
     G2_SYSVOICE_EVENTS, G2_TITLE_BG_ENTRIES,
 };
+pub use crate::profile_g3::{
+    compute_g3_progress, resolve_g3_title_bg_entry, translate_g3_chapter_title, G3CgTabSpec,
+    G3DaveEpisodeSpec, G3ProgressSummary, G3StartChapterSpec, G3_BGM_TRACKS,
+    G3_CHAPTER_TITLE_MAP, G3_CG_TABS, G3_CHAR_VOLUMES, G3_DAVE_EPISODES,
+    G3_DEFAULT_VOICE_PREFIX_CHANNELS, G3_H_RECOLLECTIONS, G3_MOVIES,
+    G3_OMAKE_SYSVOICE_EXPORT_KEYS, G3_RECOLLECTIONS, G3_SPLASH_ASSETS, G3_START_CHAPTERS,
+    G3_SYSVOICE_CHARS, G3_SYSVOICE_EVENTS, G3_TITLE_BG_ENTRIES,
+};
 use crate::vfs::{find_file_in_dir_ci, find_subdir_in_dir_ci, Cs2Vfs};
 
 /// 三部曲作品标识。
@@ -68,11 +76,18 @@ impl GameId {
                 title_bgm: "bgm01",
                 default_start_script: "start",
                 splash_assets: G1_SPLASH_ASSETS,
+                title_hg3_asset: "title",
                 title_bg_entries: G1_TITLE_BG_ENTRIES,
+                has_dynamic_title_bg: false,
                 has_scenario_select: false,
+                start_select_mode: "none",
                 has_short_stories: false,
+                has_dave_channel: false,
                 has_hscene_tab: false,
+                has_cg_tabs: false,
+                has_sysvoice_gallery: false,
                 has_progress_tab: false,
+                progress_mode: "none",
                 // 经第一部 config/startup.xml <flag><global0><start>512</start><count>512</count></global0> 实证
                 global_var_ranges: &[(512, 1023)],
                 save_normal_pages: 9,
@@ -97,11 +112,18 @@ impl GameId {
                 title_bgm: "bgm67",
                 default_start_script: "yuj_001",
                 splash_assets: G2_SPLASH_ASSETS,
+                title_hg3_asset: "title",
                 title_bg_entries: G2_TITLE_BG_ENTRIES,
+                has_dynamic_title_bg: false,
                 has_scenario_select: true,
+                start_select_mode: "g2_scenario",
                 has_short_stories: true,
+                has_dave_channel: false,
                 has_hscene_tab: true,
+                has_cg_tabs: false,
+                has_sysvoice_gallery: false,
                 has_progress_tab: true,
+                progress_mode: "g2_routes",
                 // 经第二部 config/startup.xml <flag><global0><start>512</start><count>512</count></global0> 实证
                 global_var_ranges: &[(512, 1023)],
                 save_normal_pages: 20,
@@ -123,29 +145,36 @@ impl GameId {
                 screen_width: 1280,
                 screen_height: 720,
                 fw_y_bias: -160,
-                title_bgm: "bgm01",
-                default_start_script: "pro_001",
-                splash_assets: G1_SPLASH_ASSETS,
-                title_bg_entries: G1_TITLE_BG_ENTRIES,
-                has_scenario_select: false,
+                title_bgm: "bgmr45",
+                default_start_script: "bla_001A",
+                splash_assets: G3_SPLASH_ASSETS,
+                title_hg3_asset: "sys_title",
+                title_bg_entries: G3_TITLE_BG_ENTRIES,
+                has_dynamic_title_bg: true,
+                has_scenario_select: true,
+                start_select_mode: "g3_startselect",
                 has_short_stories: false,
-                has_hscene_tab: false,
-                has_progress_tab: false,
+                has_dave_channel: true,
+                has_hscene_tab: true,
+                has_cg_tabs: true,
+                has_sysvoice_gallery: true,
+                has_progress_tab: true,
+                progress_mode: "g3_weighted",
                 // 经第三部 config/startup.xml <flag><global0><start>512</start><count>512</count></global0> 实证
                 global_var_ranges: &[(512, 1023)],
                 save_normal_pages: 20,
                 slots_per_page: 8,
                 v_code2_fallback: "FW-4NPY6FSY",
-                default_voice_prefix_channels: G2_DEFAULT_VOICE_PREFIX_CHANNELS,
+                default_voice_prefix_channels: G3_DEFAULT_VOICE_PREFIX_CHANNELS,
                 fallback_voice_channel: 10,
-                sysvoice_chars: G1_SYSVOICE_CHARS,
-                sysvoice_events: G1_SYSVOICE_EVENTS,
-                char_volumes: G1_CHAR_VOLUMES,
-                recollections: &[],
-                h_recollections: &[],
+                sysvoice_chars: G3_SYSVOICE_CHARS,
+                sysvoice_events: G3_SYSVOICE_EVENTS,
+                char_volumes: G3_CHAR_VOLUMES,
+                recollections: G3_RECOLLECTIONS,
+                h_recollections: G3_H_RECOLLECTIONS,
                 short_stories: &[],
-                bgm_tracks: &[],
-                movies: &[],
+                bgm_tracks: G3_BGM_TRACKS,
+                movies: G3_MOVIES,
             },
         }
     }
@@ -604,16 +633,30 @@ pub struct GameProfile {
     pub default_start_script: &'static str,
     /// 启动画面资源名序列（不含 `.hg3`）。
     pub splash_assets: &'static [&'static str],
-    /// 标题画面 `title.hg3` 叠加图层 Entry 序列。
+    /// 标题画面主贴图资源名（第一/二部 `"title"`，第三部 `"sys_title"`）。
+    pub title_hg3_asset: &'static str,
+    /// 标题画面叠加图层 Entry 序列。
     pub title_bg_entries: &'static [i32],
-    /// 是否启用剧情选择入口界面（第二部 `scenario_select`）。
+    /// 标题底图首层是否随全局变量动态切换（第三部按 `$525`/`$710` 切 `10..=13`）。
+    pub has_dynamic_title_bg: bool,
+    /// 是否启用剧情选择入口界面（第二部 `scenario_select` / 第三部 `startselect`）。
     pub has_scenario_select: bool,
+    /// 篇章选择面板形态标识（`"none"` / `"g2_scenario"` / `"g3_startselect"`）。
+    pub start_select_mode: &'static str,
     /// 是否启用短篇集选择界面（第二部 `ss_select` 33 篇）。
     pub has_short_stories: bool,
-    /// Extra 鉴赏是否独立分设 H 回想页签（第二部 5 页签）。
+    /// 是否启用独立 720p 戴夫频道选篇页与沙箱闭环（第三部 `dave_select`）。
+    pub has_dave_channel: bool,
+    /// Extra 鉴赏是否独立分设 H 回想页签（第二/三部）。
     pub has_hscene_tab: bool,
-    /// 系统设置是否含攻略进度页（第二部 `conf_progress`）。
+    /// Extra CG 鉴赏是否启用多篇章分组页签（第三部 4 页签 `bla`/`aft`/`pro`/`dav`）。
+    pub has_cg_tabs: bool,
+    /// Extra 鉴赏是否启用系统语音鉴赏页签（第三部 10 角色 × 29 事件）。
+    pub has_sysvoice_gallery: bool,
+    /// 系统设置是否含攻略进度页（第二部 `conf_progress` / 第三部 `conf_progless`）。
     pub has_progress_tab: bool,
+    /// 攻略进度统计页模式标识（`"none"` / `"g2_routes"` / `"g3_weighted"`）。
+    pub progress_mode: &'static str,
     /// 全局持久 `#var` 变量闭区间集合（实证均来自各部 `startup.xml` `<flag><global0>`）。
     pub global_var_ranges: &'static [(usize, usize)],
     /// 常规手动存档页数（第一部 9 页 + QL + Auto = 11 页签；第二部 20 页 + QL + Auto = 22 页签）。
@@ -805,9 +848,9 @@ pub fn mount_game_vfs(cfg: &GameMountConfig) -> Result<(Cs2Vfs, Option<u32>)> {
     if let Some(scene_path) = find_file_in_dir_ci(&cfg.game_root, "scene.int") {
         if file_non_empty(&scene_path) {
             let scene_arc = Arc::new(KifArchive::open(&scene_path, vhash)?);
-            // 第三部未加密中文 scene.int 使用 GB18030；其余原盘加密 scene.int 为纯日文 Shift-JIS
+            // 第三部未加密中文 scene.int 使用心愿屋 V1 补丁 GB18030（含 37B 括号转码 + CP932 章名译表）；其余原盘加密 scene.int 为纯日文 Shift-JIS
             let scene_policy = if cfg.game_id == GameId::Grisaia3 && !scene_arc.is_encrypted() {
-                EncodingPolicy::Gb18030
+                EncodingPolicy::Gb18030WishHouseV1
             } else {
                 EncodingPolicy::RawShiftJis
             };
@@ -846,25 +889,70 @@ pub fn mount_game_vfs(cfg: &GameMountConfig) -> Result<(Cs2Vfs, Option<u32>)> {
         }
     }
 
-    // 图像封包：优先第三部 image.lst 分卷，否则单卷 image.int
+    // 图像封包：优先 image.lst 分卷，缺 image.lst 时兜底扫描 image00.int / image01.int 双卷，再回退单卷 image.int
+    let mut mounted_image_vols = 0usize;
     if let Some(img_lst) = find_file_in_dir_ci(&cfg.game_root, "image.lst") {
-        let vols = open_kif_list(&img_lst, vhash)?;
-        for (idx, vol) in vols.into_iter().enumerate() {
-            vfs.mount_kif(
-                format!("image_vol{idx:02}"),
-                vol,
-                EncodingPolicy::RawShiftJis,
-                Some("image"),
-            );
+        if let Ok(vols) = open_kif_list(&img_lst, vhash) {
+            for (idx, vol) in vols.into_iter().enumerate() {
+                vfs.mount_kif(
+                    format!("image_vol{idx:02}"),
+                    vol,
+                    EncodingPolicy::RawShiftJis,
+                    Some("image"),
+                );
+                mounted_image_vols += 1;
+            }
         }
-    } else if let Some(img_int) = find_file_in_dir_ci(&cfg.game_root, "image.int") {
-        if file_non_empty(&img_int) {
-            vfs.mount_kif(
-                "image",
-                Arc::new(KifArchive::open(&img_int, vhash)?),
-                EncodingPolicy::RawShiftJis,
-                Some("image"),
-            );
+    }
+    if mounted_image_vols == 0 {
+        // 兜底自动扫描 image00.int / image01.int 等数字分卷（支持缺失 image.lst 的 BYOA 部署形态）
+        if let Ok(read_dir) = std::fs::read_dir(&cfg.game_root) {
+            let mut img_vols: Vec<PathBuf> = read_dir
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && file_non_empty(p)
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| {
+                                let lo = s.to_ascii_lowercase();
+                                lo.starts_with("image")
+                                    && lo.ends_with(".int")
+                                    && lo != "image.int"
+                                    && lo[5..lo.len() - 4].chars().all(|c| c.is_ascii_digit())
+                            })
+                            .unwrap_or(false)
+                })
+                .collect();
+            img_vols.sort_by_key(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default()
+            });
+            for (idx, vol_path) in img_vols.into_iter().enumerate() {
+                if let Ok(arc) = KifArchive::open(&vol_path, vhash) {
+                    vfs.mount_kif(
+                        format!("image_vol{idx:02}"),
+                        Arc::new(arc),
+                        EncodingPolicy::RawShiftJis,
+                        Some("image"),
+                    );
+                    mounted_image_vols += 1;
+                }
+            }
+        }
+    }
+    if mounted_image_vols == 0 {
+        if let Some(img_int) = find_file_in_dir_ci(&cfg.game_root, "image.int") {
+            if file_non_empty(&img_int) {
+                vfs.mount_kif(
+                    "image",
+                    Arc::new(KifArchive::open(&img_int, vhash)?),
+                    EncodingPolicy::RawShiftJis,
+                    Some("image"),
+                );
+            }
         }
     }
 

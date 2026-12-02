@@ -38,11 +38,43 @@ const QUICK_BTN_SPECS := [
 	{"id": "qload", "entry_n": 105, "entry_h": 205, "entry_p": 305, "rect": Rect2(934.0, 226.0, 90.0, 28.0)},
 ]
 
+# 独立 576p / 720p 对话框排版配置（纯由 GameProfile / sys_mwnd 画布宽度驱动，严禁在 576p 路径硬塞分支破坏 G1/G2）
+const LAYOUT_PRESET_576P := {
+	"adv_font_size": BASE_ADV_FONT_SIZE,
+	"nvl_font_size": BASE_NVL_FONT_SIZE,
+	"speaker_font_size": 20,
+	"ruby_font_size": RUBY_FONT_SIZE,
+	"adv_line_sep": ADV_LINE_SEPARATION,
+	"nvl_line_sep": NVL_LINE_SEPARATION,
+	"str_right_pad": 22.0,
+	"extra_btn_size": Vector2(54.0, 26.0),
+	"extra_btn_font": 15,
+	"badge_font": 14,
+	"badge_width": 122.0,
+}
+const LAYOUT_PRESET_720P := {
+	"adv_font_size": 24,
+	"nvl_font_size": 26,
+	"speaker_font_size": 24,
+	"ruby_font_size": 12,
+	"adv_line_sep": 12,
+	"nvl_line_sep": 14,
+	"str_right_pad": 26.0,
+	"extra_btn_size": Vector2(66.0, 30.0),
+	"extra_btn_font": 17,
+	"badge_font": 16,
+	"badge_width": 146.0,
+}
+
 # 对话框右上檐原厂功能图标（语音重播 107/207 @(863,432) 与隐藏窗口 106/206 @(899,433)）
 const QUICK_ICON_SPECS := [
 	{"id": "voice", "entry_n": 107, "entry_h": 207, "entry_p": 107, "rect": Rect2(858.0, 106.0, 36.0, 34.0)},
 	{"id": "hide",  "entry_n": 106, "entry_h": 206, "entry_p": 106, "rect": Rect2(894.0, 106.0, 36.0, 34.0)},
 ]
+# 720p 9 键对话框专属第 9 键（108/208/308 `_SYS_SAVE` 快捷存档，仅当 sys_mwnd.hg3 含 entry 108 时显示）
+const QUICK_SAVE_ICON_SPEC := {
+	"id": "save", "entry_n": 108, "entry_h": 208, "entry_p": 308, "rect": Rect2(1070.0, 122.0, 48.0, 36.0),
+}
 
 var _runtime: Node = null
 var _font: Font = null
@@ -59,6 +91,18 @@ var _fpl_rect := Rect2(0.0, 3.0, 231.0, 251.0)
 var _str_rect := Rect2(246.0, 142.0, 648.0, 102.0)
 var _name_rect := Rect2(238.0, 116.0, 312.0, 27.0)
 var _click_rect := Rect2(877.0, 208.0, 37.0, 37.0)
+var _is_720p_layout: bool = false
+var _active_adv_font_size: int = BASE_ADV_FONT_SIZE
+var _active_nvl_font_size: int = BASE_NVL_FONT_SIZE
+var _active_ruby_font_size: int = RUBY_FONT_SIZE
+var _active_adv_line_sep: int = ADV_LINE_SEPARATION
+var _active_nvl_line_sep: int = NVL_LINE_SEPARATION
+var _active_str_right_pad: float = 22.0
+var _has_save_quick_btn: bool = false
+var _has_hmwnd: bool = false
+var _is_hmwnd: bool = false
+var _active_mwnd_skin: String = "sys_mwnd"
+var _mwnd_skin_cache: Dictionary = {} # skin_name -> {bg0, bg1, btns}
 
 var _root: Control = null
 var _click_catcher: Control = null
@@ -75,14 +119,16 @@ var _fw_plane: Control = null
 var _fw_mask_shader: Shader = null
 var _fw_mask_tex: Texture2D = null
 var _fw_slots: Dictionary = {} # fw_0..fw_3 预分配固定头像槽位池（0 add_child）
-var _mouth_anim_active: bool = false
-var _rng := RandomNumberGenerator.new()
 
 var _speaker_label: Label = null
 var _adv_rich: RichTextLabel = null
 var _adv_ruby_overlay: Control = null
 var _adv_ruby_pool: Array[Label] = []
 var _wait_icon: TextureRect = null
+const WAIT_ICON_FRAME_SEC := 0.09
+var _wait_icon_frames: Array[Texture2D] = []
+var _wait_icon_frame_idx: int = 0
+var _wait_icon_frame_timer: float = 0.0
 
 # NVL 全屏小说框
 var _nvl_box: Control = null
@@ -122,7 +168,6 @@ var _current_base_font_sz: int = BASE_ADV_FONT_SIZE
 var _soft_break_ruby_spans: Dictionary = {} # span_idx -> true
 var _pause_remaining_sec: float = 0.0
 var _waiting_inline_click: bool = false
-var _auto_inline_wait_sec: float = 0.0
 var _voice_playing: bool = false
 var _ruby_layout_dirty: bool = false
 var _wait_blink_phase: float = 0.0
@@ -138,7 +183,6 @@ var _mouse_drag_consumed: bool = false
 
 func _ready() -> void:
 	layer = 10
-	_rng.randomize()
 	_font = load(FONT_PATH)
 	_fw_mask_shader = load(FW_MASK_SHADER_PATH)
 
@@ -349,55 +393,23 @@ func _create_fixed_fw_slot(slot_key: String) -> void:
 	main_tex.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	shake_pivot.add_child(main_tex)
 
-	var blink_patch := TextureRect.new()
-	blink_patch.name = "BlinkPatch"
-	blink_patch.visible = false
-	blink_patch.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-	blink_patch.stretch_mode = TextureRect.STRETCH_SCALE
-	blink_patch.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	shake_pivot.add_child(blink_patch)
-
-	var lip_patch := TextureRect.new()
-	lip_patch.name = "LipPatch"
-	lip_patch.visible = false
-	lip_patch.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-	lip_patch.stretch_mode = TextureRect.STRETCH_SCALE
-	lip_patch.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	shake_pivot.add_child(lip_patch)
-
 	_fw_plane.add_child(root)
 
 	var mat_main: ShaderMaterial = null
-	var mat_blink: ShaderMaterial = null
-	var mat_lip: ShaderMaterial = null
 	if _fw_mask_shader != null:
 		mat_main = ShaderMaterial.new()
 		mat_main.shader = _fw_mask_shader
-		mat_blink = ShaderMaterial.new()
-		mat_blink.shader = _fw_mask_shader
-		mat_lip = ShaderMaterial.new()
-		mat_lip.shader = _fw_mask_shader
 
 	_fw_slots[slot_key] = {
 		"root": root,
 		"shake_pivot": shake_pivot,
 		"sprite": main_tex,
-		"blink": blink_patch,
-		"lip": lip_patch,
 		"mat_main": mat_main,
-		"mat_blink": mat_blink,
-		"mat_lip": mat_lip,
 		"active": false,
 		"asset": "",
 		"meta": {},
 		"tween": null,
 		"shake_tween": null,
-		"blink_timer": _rng.randf_range(2.6, 5.0),
-		"blink_closing": false,
-		"has_blink": false,
-		"lip_frames": [],
-		"lip_index": -1,
-		"lip_timer": 0.0,
 		"color_mode": 0,
 		"tone_rgb": Vector3(1.0, 1.0, 1.0),
 	}
@@ -439,8 +451,11 @@ func _build_quick_buttons() -> void:
 		_quick_buttons[aid] = tbtn
 		_quick_visuals[aid] = vtex
 
-	# 2. 对话框右上檐原厂功能图标 TextureButton（语音重播 107/207 + 隐藏窗口 106/206，不裁切发光光晕）
-	for ispec in QUICK_ICON_SPECS:
+	# 2. 对话框右上檐原厂功能图标 TextureButton（语音重播 107/207 + 隐藏窗口 106/206 + 预建第 9 键 108/208/308 `_SYS_SAVE`，0 add_child）
+	var icon_specs: Array = []
+	icon_specs.append_array(QUICK_ICON_SPECS)
+	icon_specs.append(QUICK_SAVE_ICON_SPEC)
+	for ispec in icon_specs:
 		var iid: String = str(ispec["id"])
 		var ir: Rect2 = ispec["rect"]
 		var ibtn := TextureButton.new()
@@ -451,6 +466,8 @@ func _build_quick_buttons() -> void:
 		ibtn.ignore_texture_size = true
 		ibtn.mouse_filter = Control.MOUSE_FILTER_STOP
 		ibtn.focus_mode = Control.FOCUS_NONE
+		if iid == "save":
+			ibtn.visible = false
 		var ivtex := TextureRect.new()
 		ivtex.name = "VisualTex"
 		ivtex.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
@@ -564,18 +581,25 @@ func setup(runtime_node: Node, logical_w: int, logical_h: int) -> void:
 	sync_mode_buttons()
 
 
-## 从 VFS 实时加载第一部 v1.2 汉化 UI 贴图（sys_mwnd.hg3 / sys_mwnd_fmask.hg3），并按当前 Profile 参数化布局。
+## 从 VFS 实时加载当前 Profile 对应的对话框贴图（sys_mwnd.hg3 / sys_hmwnd.hg3 / sys_mwnd_fmask.hg3），并按画布规格参数化排版。
 func _load_vfs_ui_assets() -> void:
 	if _runtime == null:
 		return
+	_mwnd_skin_cache.clear()
+	_quick_textures.clear()
+	_is_hmwnd = false
+	_active_mwnd_skin = "sys_mwnd"
+	_has_hmwnd = false
+	_has_save_quick_btn = false
 
-	# 1. 读取跨部动态布局度量（PY / fbase / fpl / str / name / click / fw_y_bias）
+	# 1. 读取跨部动态布局度量（PY / fbase / fpl / str / name / click / fw_y_bias / 8~9 键 / has_hmwnd）
 	if _runtime.has_method("get_hud_layout_metrics"):
 		var m: Dictionary = _runtime.call("get_hud_layout_metrics")
 		if bool(m.get("ok", false)):
 			_mwnd_canvas_size = Vector2(float(m.get("mwnd_canvas_w", 1024)), float(m.get("mwnd_canvas_h", 254)))
 			_mwnd_py = float(m.get("py", _logical_size.y - _mwnd_canvas_size.y))
 			_fw_y_bias = float(m.get("fw_y_bias", -160))
+			_has_hmwnd = bool(m.get("has_hmwnd", false))
 			_fbase_pos = Vector2(float(m.get("fbase_x", 96)), float(m.get("fbase_y", 1)))
 			_fpl_rect = Rect2(
 				float(m.get("fpl_x", 0)),
@@ -602,82 +626,201 @@ func _load_vfs_ui_assets() -> void:
 				float(m.get("click_h", 37))
 			)
 
+			_apply_layout_preset(_mwnd_canvas_size.x > 1024.0)
+
+			var bm: Variant = m.get("btn_metrics", {})
+			_has_save_quick_btn = (bm is Dictionary) and (bm as Dictionary).has("108")
+			if _quick_buttons.has("save"):
+				(_quick_buttons["save"] as CanvasItem).visible = _has_save_quick_btn and not _novel_mode
+
 			_adv_box.size = _mwnd_canvas_size
 			_quick_bar.size = _mwnd_canvas_size
+			if _adv_bg_panel != null:
+				var sx := _mwnd_canvas_size.x / 1024.0
+				var sy := _mwnd_canvas_size.y / 254.0
+				_adv_bg_panel.position = Vector2(roundf(58.0 * sx), roundf(102.0 * sy))
+				_adv_bg_panel.size = Vector2(roundf(886.0 * sx), roundf(148.0 * sy))
 			_fw_plane.position = _fpl_rect.position
 			_fw_plane.size = _fpl_rect.size
 			_speaker_label.position = _name_rect.position
 			_speaker_label.size = _name_rect.size
 			_adv_rich.position = _str_rect.position
-			_adv_rich.size = Vector2(maxf(_str_rect.size.x - 22.0, 200.0), _str_rect.size.y)
+			_adv_rich.size = Vector2(maxf(_str_rect.size.x - _active_str_right_pad, 200.0), _str_rect.size.y)
 			_adv_ruby_overlay.position = _adv_rich.position
 			_adv_ruby_overlay.size = _adv_rich.size
 			_wait_icon.position = _click_rect.position
 			_wait_icon.size = _click_rect.size
-			_apply_dynamic_btn_hotspots(m.get("btn_metrics", {}))
+			_apply_dynamic_btn_hotspots(bm)
 
 	if not _runtime.has_method("load_ui_hg3_entry"):
 		return
 
-	# 2. 对话框底框 bg[0] (#1) 与装饰框 bg[1] (#2)
-	var bg0: Dictionary = _runtime.call("load_ui_hg3_entry", "sys_mwnd", 1)
-	if bool(bg0.get("ok", false)):
-		var tex0: Texture2D = bg0.get("texture", null)
-		if tex0 != null:
-			_adv_frame_tex_0.texture = tex0
-			_adv_frame_tex_0.position = Vector2(float(bg0.get("offset_x", 65)), float(bg0.get("offset_y", 100)))
-			_adv_frame_tex_0.size = Vector2(float(bg0.get("width", 887)), float(bg0.get("height", 154)))
-			_adv_bg_panel.visible = false
-
-	var bg1: Dictionary = _runtime.call("load_ui_hg3_entry", "sys_mwnd", 2)
-	if bool(bg1.get("ok", false)):
-		var tex1: Texture2D = bg1.get("texture", null)
-		if tex1 != null:
-			_adv_frame_tex_1.texture = tex1
-			_adv_frame_tex_1.position = Vector2(float(bg1.get("offset_x", 66)), float(bg1.get("offset_y", 100)))
-			_adv_frame_tex_1.size = Vector2(float(bg1.get("width", 816)), float(bg1.get("height", 154)))
+	# 2. 对话框皮肤贴图（底框 + 6 键 + 语音/隐藏/可选第 9 键 _SYS_SAVE）
+	_apply_mwnd_skin("sys_mwnd")
 
 	# 3. 头像 Alpha 羽化遮罩 sys_mwnd_fmask.hg3#0
+	_fw_mask_tex = null
 	var fmask_res: Dictionary = _runtime.call("load_ui_hg3_entry", "sys_mwnd_fmask", 0)
 	if bool(fmask_res.get("ok", false)):
 		_fw_mask_tex = fmask_res.get("texture", null)
 
-	# 4. 翻页角标 click.hg3#0
-	var click_res: Dictionary = _runtime.call("load_ui_hg3_entry", "click", 0)
+	# 4. 翻页角标（G1/G2 为 click.hg3，G3 为 sys_click.hg3；加载原生 8 帧循环动画序列 0..7）
+	_wait_icon.texture = null
+	_wait_icon_frames.clear()
+	_wait_icon_frame_idx = 0
+	_wait_icon_frame_timer = 0.0
+	var wait_glyph := _wait_icon.get_node_or_null("WaitGlyph")
+	if wait_glyph != null:
+		wait_glyph.visible = true
+	var click_asset := "click"
+	var click_res: Dictionary = _runtime.call("load_ui_hg3_entry", click_asset, 0)
+	if not bool(click_res.get("ok", false)):
+		click_asset = "sys_click"
+		click_res = _runtime.call("load_ui_hg3_entry", click_asset, 0)
 	if bool(click_res.get("ok", false)):
 		var wtex: Texture2D = click_res.get("texture", null)
 		if wtex != null:
-			_wait_icon.texture = wtex
-			var g := _wait_icon.get_node_or_null("WaitGlyph")
-			if g != null:
-				g.visible = false
+			_wait_icon_frames.append(wtex)
+			for fidx in range(1, 16):
+				var fr: Dictionary = _runtime.call("load_ui_hg3_entry", click_asset, fidx)
+				if not bool(fr.get("ok", false)):
+					break
+				var ftex: Texture2D = fr.get("texture", null)
+				if ftex != null:
+					_wait_icon_frames.append(ftex)
+			_wait_icon.texture = _wait_icon_frames[0]
+			_wait_icon.modulate.a = 1.0
+			if wait_glyph != null:
+				wait_glyph.visible = false
 
-	# 5. 右下角 6 键 + 语音重播 107 + 隐藏窗口 106：直接挂载 UPDATE01.INT/sys_mwnd.hg3 原寸三态贴图（0 裁切、0 位移、0 CPU 像素拷贝）
+
+func _apply_layout_preset(is_720p: bool) -> void:
+	_is_720p_layout = is_720p
+	var p: Dictionary = LAYOUT_PRESET_720P if is_720p else LAYOUT_PRESET_576P
+	_active_adv_font_size = int(p["adv_font_size"])
+	_active_nvl_font_size = int(p["nvl_font_size"])
+	_active_ruby_font_size = int(p["ruby_font_size"])
+	_active_adv_line_sep = int(p["adv_line_sep"])
+	_active_nvl_line_sep = int(p["nvl_line_sep"])
+	_active_str_right_pad = float(p["str_right_pad"])
+
+	if _speaker_label != null:
+		_speaker_label.add_theme_font_size_override("font_size", int(p["speaker_font_size"]))
+	if _adv_rich != null:
+		_adv_rich.add_theme_font_size_override("normal_font_size", _active_adv_font_size)
+		_adv_rich.add_theme_font_size_override("bold_font_size", _active_adv_font_size)
+		_adv_rich.add_theme_constant_override("line_separation", _active_adv_line_sep)
+	if _nvl_rich != null:
+		_nvl_rich.add_theme_font_size_override("normal_font_size", _active_nvl_font_size)
+		_nvl_rich.add_theme_font_size_override("bold_font_size", _active_nvl_font_size)
+		_nvl_rich.add_theme_constant_override("line_separation", _active_nvl_line_sep)
+	for lbl in _adv_ruby_pool:
+		lbl.add_theme_font_size_override("font_size", _active_ruby_font_size)
+	for lbl in _nvl_ruby_pool:
+		lbl.add_theme_font_size_override("font_size", _active_ruby_font_size)
+	if _mode_badge != null:
+		_mode_badge.add_theme_font_size_override("font_size", int(p["badge_font"]))
+		_mode_badge.size = Vector2(float(p["badge_width"]), 28.0 if is_720p else 24.0)
+	for eid in ["log", "menu"]:
+		if _quick_buttons.has(eid):
+			var eb := _quick_buttons[eid] as Button
+			if eb != null:
+				eb.add_theme_font_size_override("font_size", int(p["extra_btn_font"]))
+
+
+func _load_mwnd_skin_bundle(skin_name: String) -> Dictionary:
+	if _mwnd_skin_cache.has(skin_name):
+		return _mwnd_skin_cache[skin_name]
+	var bg0: Dictionary = _runtime.call("load_ui_hg3_entry", skin_name, 1)
+	var bg1: Dictionary = _runtime.call("load_ui_hg3_entry", skin_name, 2)
+	var btns: Dictionary = {}
 	var all_tex_specs: Array = []
 	all_tex_specs.append_array(QUICK_BTN_SPECS)
 	all_tex_specs.append_array(QUICK_ICON_SPECS)
+	if _has_save_quick_btn:
+		all_tex_specs.append(QUICK_SAVE_ICON_SPEC)
 	for spec in all_tex_specs:
 		var aid: String = str(spec["id"])
-		var tbtn := _quick_buttons.get(aid, null) as TextureButton
-		if tbtn == null:
-			continue
-		var entry_n := _load_btn_state_entry(int(spec["entry_n"]))
-		var entry_h := _load_btn_state_entry(int(spec["entry_h"]))
-		var entry_d := _load_btn_state_entry(int(spec["entry_p"]))
+		var entry_n := _load_btn_state_entry(skin_name, int(spec["entry_n"]))
+		var entry_h := _load_btn_state_entry(skin_name, int(spec["entry_h"]))
+		var entry_d := _load_btn_state_entry(skin_name, int(spec["entry_p"]))
+		# 检测实盘 2x2@(0,0) 全透明占位禁用贴图（如 G3 sys_mwnd#308），禁用时直接隐藏而非半透明残留
+		var is_placeholder_disabled := (
+			int(spec["entry_p"]) != int(spec["entry_n"])
+			and not entry_d.is_empty()
+			and float(entry_d.get("w", 0)) <= 4.0
+			and float(entry_d.get("h", 0)) <= 4.0
+		)
+		if is_placeholder_disabled:
+			entry_d = {}
 		if not entry_n.is_empty():
-			_quick_textures[aid] = {
+			btns[aid] = {
 				"normal": entry_n,
 				"hover": entry_h if not entry_h.is_empty() else entry_n,
 				"disabled": entry_d if not entry_d.is_empty() else entry_n,
 				"has_disabled_tex": (not entry_d.is_empty()) and int(spec["entry_p"]) != int(spec["entry_n"]),
-				"active": false,
-				"hovered": false,
-				"pressed": false,
+				"hide_when_disabled": is_placeholder_disabled,
 			}
-			_refresh_tex_btn_visual(aid)
+	var bundle := {"bg0": bg0, "bg1": bg1, "btns": btns}
+	_mwnd_skin_cache[skin_name] = bundle
+	return bundle
 
 
-## 按 `sys_mwnd.hg3` 元数据动态计算 6 键与右上檐图标的无缝贴边热区（自动适配 G1/G2 1024 与 G3 1280 零硬编码）。
+## 动态切换对话框皮肤（sys_mwnd <-> sys_hmwnd），运行期严格 0 add_child。
+func _apply_mwnd_skin(skin_name: String) -> void:
+	if _runtime == null or not _runtime.has_method("load_ui_hg3_entry"):
+		return
+	var target := skin_name
+	var bundle := _load_mwnd_skin_bundle(target)
+	var bg0: Dictionary = bundle.get("bg0", {})
+	if not bool(bg0.get("ok", false)) and target != "sys_mwnd":
+		target = "sys_mwnd"
+		bundle = _load_mwnd_skin_bundle(target)
+		bg0 = bundle.get("bg0", {})
+
+	_active_mwnd_skin = target
+	if bool(bg0.get("ok", false)) and bg0.get("texture", null) != null:
+		var tex0: Texture2D = bg0.get("texture", null)
+		_adv_frame_tex_0.texture = tex0
+		_adv_frame_tex_0.position = Vector2(float(bg0.get("offset_x", 65)), float(bg0.get("offset_y", 100)))
+		_adv_frame_tex_0.size = Vector2(float(bg0.get("width", 887)), float(bg0.get("height", 154)))
+		_adv_frame_tex_0.visible = true
+		_adv_bg_panel.visible = false
+	else:
+		_adv_frame_tex_0.texture = null
+		_adv_frame_tex_0.visible = false
+		_adv_bg_panel.visible = true
+
+	var bg1: Dictionary = bundle.get("bg1", {})
+	if bool(bg1.get("ok", false)) and bg1.get("texture", null) != null:
+		var tex1: Texture2D = bg1.get("texture", null)
+		_adv_frame_tex_1.texture = tex1
+		_adv_frame_tex_1.position = Vector2(float(bg1.get("offset_x", 66)), float(bg1.get("offset_y", 100)))
+		_adv_frame_tex_1.size = Vector2(float(bg1.get("width", 816)), float(bg1.get("height", 154)))
+		_adv_frame_tex_1.visible = true
+	else:
+		_adv_frame_tex_1.texture = null
+		_adv_frame_tex_1.visible = false
+
+	var btns: Dictionary = bundle.get("btns", {})
+	for aid in btns:
+		var bdata: Dictionary = btns[aid]
+		var prev_info: Dictionary = _quick_textures.get(aid, {})
+		_quick_textures[aid] = {
+			"normal": bdata["normal"],
+			"hover": bdata["hover"],
+			"disabled": bdata["disabled"],
+			"has_disabled_tex": bool(bdata["has_disabled_tex"]),
+			"hide_when_disabled": bool(bdata.get("hide_when_disabled", false)),
+			"active": bool(prev_info.get("active", false)),
+			"hovered": bool(prev_info.get("hovered", false)),
+			"pressed": bool(prev_info.get("pressed", false)),
+		}
+		_refresh_tex_btn_visual(aid)
+	_refresh_dialog_opacity()
+
+
+## 按 `sys_mwnd.hg3` 元数据动态计算 6 键与右上檐图标的无缝贴边热区（独立支持 576p 8 键与 720p 9 键，零硬编码）。
 func _apply_dynamic_btn_hotspots(btn_metrics: Variant) -> void:
 	if not (btn_metrics is Dictionary) or (btn_metrics as Dictionary).is_empty():
 		return
@@ -716,7 +859,9 @@ func _apply_dynamic_btn_hotspots(btn_metrics: Variant) -> void:
 				btn.position = Vector2(hit_x, top_y)
 				btn.size = Vector2(hit_w, maxf(bot_y - top_y, 18.0))
 
-	# 2. 右上檐语音(107)与隐藏(106)图标及左侧紧凑 履历/菜单 相对对齐
+	# 2. 右上檐功能图标热区：
+	#    - 9 键布局（含 108 `_SYS_SAVE`）：voice(107) | save(108) | hide(106) 三枚无缝切分，左侧排布 720p 履历/菜单
+	#    - 8 键布局（无 108）：保持 G1/G2 原有 voice(107) | hide(106) 与 576p 履历/菜单完全不动
 	if bm.has("107") and bm.has("106"):
 		var m107: Dictionary = bm["107"]
 		var m106: Dictionary = bm["106"]
@@ -728,33 +873,71 @@ func _apply_dynamic_btn_hotspots(btn_metrics: Variant) -> void:
 		var h_y := float(m106.get("y", 111))
 		var h_w := float(m106.get("w", 24))
 		var h_h := float(m106.get("h", 25))
-		var mid_x: float = roundf((v_x + v_w + h_x) * 0.5)
 		var v_left := maxf(v_x - 5.0, 0.0)
-		var top_ic := maxf(minf(v_y, h_y) - 4.0, 100.0)
-		var ic_h := maxf(maxf(v_h, h_h) + 7.0, 30.0)
 		var right_limit: float = (_quick_buttons["skip"] as Control).position.x if _quick_buttons.has("skip") else (h_x + h_w + 6.0)
-		if _quick_buttons.has("voice"):
-			var vb := _quick_buttons["voice"] as Control
-			vb.position = Vector2(v_left, top_ic)
-			vb.size = Vector2(maxf(mid_x - v_left, 28.0), ic_h)
-		if _quick_buttons.has("hide"):
-			var hb := _quick_buttons["hide"] as Control
-			hb.position = Vector2(mid_x, top_ic)
-			hb.size = Vector2(maxf(right_limit - mid_x, 28.0), ic_h)
-		if _quick_buttons.has("menu"):
-			var mb := _quick_buttons["menu"] as Control
-			mb.position = Vector2(maxf(v_left - 56.0, 0.0), maxf(top_ic - 2.0, 100.0))
-			mb.size = Vector2(54.0, 26.0)
-		if _quick_buttons.has("log"):
-			var lb := _quick_buttons["log"] as Control
-			lb.position = Vector2(maxf(v_left - 112.0, 0.0), maxf(top_ic - 2.0, 100.0))
-			lb.size = Vector2(54.0, 26.0)
-		if _mode_badge != null:
-			_mode_badge.position = Vector2(maxf(v_left - 240.0, 0.0), maxf(top_ic + 6.0, 106.0))
+
+		if bm.has("108"):
+			var m108: Dictionary = bm["108"]
+			var s_x := float(m108.get("x", 1074))
+			var s_y := float(m108.get("y", 130))
+			var s_w := float(m108.get("w", 43))
+			var s_h := float(m108.get("h", 28))
+			var top_ic := maxf(minf(minf(v_y, s_y), h_y) - 4.0, 100.0)
+			var ic_h := maxf(maxf(maxf(v_h, s_h), h_h) + 8.0, 34.0)
+			var mid_vs: float = roundf((v_x + v_w + s_x) * 0.5)
+			var mid_sh: float = roundf((s_x + s_w + h_x) * 0.5)
+			if _quick_buttons.has("voice"):
+				var vb := _quick_buttons["voice"] as Control
+				vb.position = Vector2(v_left, top_ic)
+				vb.size = Vector2(maxf(mid_vs - v_left, 28.0), ic_h)
+			if _quick_buttons.has("save"):
+				var sb := _quick_buttons["save"] as Control
+				sb.position = Vector2(mid_vs, top_ic)
+				sb.size = Vector2(maxf(mid_sh - mid_vs, 32.0), ic_h)
+			if _quick_buttons.has("hide"):
+				var hb := _quick_buttons["hide"] as Control
+				hb.position = Vector2(mid_sh, top_ic)
+				hb.size = Vector2(maxf(right_limit - mid_sh, 28.0), ic_h)
+			var preset: Dictionary = LAYOUT_PRESET_720P if _is_720p_layout else LAYOUT_PRESET_576P
+			var esz: Vector2 = preset["extra_btn_size"]
+			var gap := 4.0
+			if _quick_buttons.has("menu"):
+				var mb := _quick_buttons["menu"] as Control
+				mb.position = Vector2(maxf(v_left - esz.x - gap, 0.0), maxf(top_ic + 2.0, 100.0))
+				mb.size = esz
+			if _quick_buttons.has("log"):
+				var lb := _quick_buttons["log"] as Control
+				lb.position = Vector2(maxf(v_left - (esz.x + gap) * 2.0, 0.0), maxf(top_ic + 2.0, 100.0))
+				lb.size = esz
+			if _mode_badge != null:
+				var bw := float(preset["badge_width"])
+				_mode_badge.position = Vector2(maxf(v_left - (esz.x + gap) * 2.0 - bw - 10.0, 0.0), maxf(top_ic + 6.0, 106.0))
+		else:
+			var mid_x: float = roundf((v_x + v_w + h_x) * 0.5)
+			var top_ic := maxf(minf(v_y, h_y) - 4.0, 100.0)
+			var ic_h := maxf(maxf(v_h, h_h) + 7.0, 30.0)
+			if _quick_buttons.has("voice"):
+				var vb := _quick_buttons["voice"] as Control
+				vb.position = Vector2(v_left, top_ic)
+				vb.size = Vector2(maxf(mid_x - v_left, 28.0), ic_h)
+			if _quick_buttons.has("hide"):
+				var hb := _quick_buttons["hide"] as Control
+				hb.position = Vector2(mid_x, top_ic)
+				hb.size = Vector2(maxf(right_limit - mid_x, 28.0), ic_h)
+			if _quick_buttons.has("menu"):
+				var mb := _quick_buttons["menu"] as Control
+				mb.position = Vector2(maxf(v_left - 56.0, 0.0), maxf(top_ic - 2.0, 100.0))
+				mb.size = Vector2(54.0, 26.0)
+			if _quick_buttons.has("log"):
+				var lb := _quick_buttons["log"] as Control
+				lb.position = Vector2(maxf(v_left - 112.0, 0.0), maxf(top_ic - 2.0, 100.0))
+				lb.size = Vector2(54.0, 26.0)
+			if _mode_badge != null:
+				_mode_badge.position = Vector2(maxf(v_left - 240.0, 0.0), maxf(top_ic + 6.0, 106.0))
 
 
-func _load_btn_state_entry(entry_id: int) -> Dictionary:
-	var res: Dictionary = _runtime.call("load_ui_hg3_entry", "sys_mwnd", entry_id)
+func _load_btn_state_entry(skin_name: String, entry_id: int) -> Dictionary:
+	var res: Dictionary = _runtime.call("load_ui_hg3_entry", skin_name, entry_id)
 	if not bool(res.get("ok", false)):
 		return {}
 	var tex: Texture2D = res.get("texture", null)
@@ -792,17 +975,31 @@ func _refresh_tex_btn_visual(action_id: String) -> void:
 	var chosen: Dictionary
 	var alpha := 1.0
 	if tbtn.disabled:
+		info["hovered"] = false
+		info["pressed"] = false
+		if bool(info.get("hide_when_disabled", false)):
+			vtex.visible = false
+			vtex.texture = null
+			tbtn.visible = false
+			return
+		vtex.visible = true
 		chosen = info["disabled"]
 		alpha = 0.85 if bool(info.get("has_disabled_tex", false)) else 0.45
-	elif bool(info.get("active", false)) or bool(info.get("hovered", false)):
-		chosen = info["hover"]
-		alpha = 0.88 if bool(info.get("pressed", false)) else 1.0
-	elif bool(info.get("pressed", false)):
-		chosen = info["hover"]
-		alpha = 0.88
 	else:
-		chosen = info["normal"]
-		alpha = 1.0
+		vtex.visible = true
+		if action_id == "save":
+			tbtn.visible = _has_save_quick_btn and not _novel_mode
+		elif bool(info.get("hide_when_disabled", false)):
+			tbtn.visible = true
+		if bool(info.get("active", false)) or bool(info.get("hovered", false)):
+			chosen = info["hover"]
+			alpha = 0.88 if bool(info.get("pressed", false)) else 1.0
+		elif bool(info.get("pressed", false)):
+			chosen = info["hover"]
+			alpha = 0.88
+		else:
+			chosen = info["normal"]
+			alpha = 1.0
 	var tex: Texture2D = chosen.get("texture", null)
 	vtex.texture = tex
 	vtex.position = Vector2(float(chosen.get("ox", 0.0)) - tbtn.position.x, float(chosen.get("oy", 0.0)) - tbtn.position.y)
@@ -917,6 +1114,12 @@ func _reset_gesture_state() -> void:
 	_gesture_consumed = false
 	_mouse_pressed = false
 	_mouse_drag_consumed = false
+	for aid in _quick_textures:
+		var info: Dictionary = _quick_textures[aid]
+		if bool(info.get("hovered", false)) or bool(info.get("pressed", false)):
+			info["hovered"] = false
+			info["pressed"] = false
+			_refresh_tex_btn_visual(str(aid))
 
 
 func _on_quick_btn_gui_input(event: InputEvent, action_id: String) -> void:
@@ -1070,12 +1273,24 @@ func handle_primary_tap() -> void:
 	advance_requested.emit()
 
 
+func trigger_primary_tap_from_shortcut() -> void:
+	if not _hud_enabled:
+		return
+	_handle_single_tap_action()
+
+
+func is_waiting_inline_click() -> bool:
+	return _waiting_inline_click
+
+
+func resume_inline_click() -> void:
+	if _waiting_inline_click:
+		_waiting_inline_click = false
+		_pause_remaining_sec = 0.0
+
+
 func is_typing_complete() -> bool:
 	return _visible_chars_int >= _total_visible_chars and not _waiting_inline_click
-
-
-func is_actively_typing() -> bool:
-	return _hud_enabled and not is_typing_complete() and _pause_remaining_sec <= 0.0 and not _waiting_inline_click
 
 
 func complete_typing_instantly() -> void:
@@ -1093,11 +1308,16 @@ func complete_typing_instantly() -> void:
 	_update_ruby_visibility()
 
 
-## 仅同步窗口模式（避免非对白 Delta 切换 meswnd02 时漏掉隐藏 click.hg3）。
+## 仅同步窗口模式（避免非对白 Delta 切换 meswnd02 / meswnd_h 时漏掉隐藏 click.hg3 或切换 sys_hmwnd）。
 func sync_window_mode_from_delta(delta_dict: Dictionary) -> void:
 	var new_novel := bool(delta_dict.get("novel_mode", _novel_mode))
 	_window_mode = str(delta_dict.get("window_mode", "novel" if new_novel else _window_mode)).strip_edges().to_lower()
 	_is_meswnd02 = bool(delta_dict.get("is_meswnd02", (not new_novel) and (_window_mode == "meswnd02")))
+	_is_hmwnd = bool(delta_dict.get("is_hmwnd", (not new_novel) and (_window_mode == "meswnd_h")))
+	if _has_hmwnd:
+		var target_skin := "sys_hmwnd" if _is_hmwnd else "sys_mwnd"
+		if target_skin != _active_mwnd_skin:
+			_apply_mwnd_skin(target_skin)
 	if _is_meswnd02 and _wait_icon != null:
 		_wait_icon.visible = false
 
@@ -1114,6 +1334,11 @@ func apply_dialogue_delta(delta_dict: Dictionary) -> void:
 	_novel_mode = new_novel
 	_window_mode = str(delta_dict.get("window_mode", "novel" if new_novel else "meswnd")).strip_edges().to_lower()
 	_is_meswnd02 = bool(delta_dict.get("is_meswnd02", (not new_novel) and (_window_mode == "meswnd02")))
+	_is_hmwnd = bool(delta_dict.get("is_hmwnd", (not new_novel) and (_window_mode == "meswnd_h")))
+	if _has_hmwnd:
+		var target_skin := "sys_hmwnd" if _is_hmwnd else "sys_mwnd"
+		if target_skin != _active_mwnd_skin:
+			_apply_mwnd_skin(target_skin)
 	if _is_meswnd02 and _wait_icon != null:
 		_wait_icon.visible = false
 	_frame_visible = new_frame_vis
@@ -1124,6 +1349,11 @@ func apply_dialogue_delta(delta_dict: Dictionary) -> void:
 	_nvl_box.visible = _novel_mode
 	if _quick_buttons.has("voice"):
 		(_quick_buttons["voice"] as CanvasItem).visible = not _novel_mode
+	if _quick_buttons.has("save"):
+		var save_btn := _quick_buttons["save"] as BaseButton
+		var hide_on_dis := _quick_textures.has("save") and bool(_quick_textures["save"].get("hide_when_disabled", false))
+		var save_blocked := _is_runtime_save_blocked()
+		save_btn.visible = _has_save_quick_btn and (not _novel_mode) and (not (save_btn.disabled and (save_blocked or hide_on_dis)))
 	if _quick_buttons.has("hide"):
 		(_quick_buttons["hide"] as CanvasItem).visible = not _novel_mode
 	if mode_switched:
@@ -1138,7 +1368,7 @@ func apply_dialogue_delta(delta_dict: Dictionary) -> void:
 		_speaker_label.visible = true
 
 	# 解析强类型 TextSpan（No Double State，严禁 GDScript 正则解析原始脚本）
-	var base_font_sz := BASE_NVL_FONT_SIZE if _novel_mode else BASE_ADV_FONT_SIZE
+	var base_font_sz := _active_nvl_font_size if _novel_mode else _active_adv_font_size
 	var built := _build_bbcode_from_spans(spans, base_font_sz)
 	var bbcode: String = str(built["bbcode"])
 	var vis_total: int = int(built["visible_count"])
@@ -1173,20 +1403,31 @@ func apply_dialogue_delta(delta_dict: Dictionary) -> void:
 	var prefs := _get_prefs()
 	var cps := int(prefs.get("text_speed_cps", 45))
 	var vm_state: Dictionary = _runtime.call("get_vm_state") if _runtime != null and _runtime.has_method("get_vm_state") else {}
-	var instant := (cps <= 0) or bool(vm_state.get("skip_mode", false)) or vis_total == 0
+	var is_skip := bool(vm_state.get("skip_mode", false))
 
 	_pause_remaining_sec = 0.0
 	_waiting_inline_click = false
 	_auto_idle_sec = 0.0
 
-	if instant:
+	if is_skip or vis_total == 0:
+		for p in _pause_points:
+			p["triggered"] = true
+		for w in _wait_points:
+			w["consumed"] = true
 		_visible_chars_float = float(vis_total)
 		_visible_chars_int = vis_total
+		active_rich.visible_characters = _visible_chars_int
+	elif cps <= 0:
+		if not _advance_instant_to_next_wait():
+			for p in _pause_points:
+				p["triggered"] = true
+			_visible_chars_float = float(vis_total)
+			_visible_chars_int = vis_total
+			active_rich.visible_characters = _visible_chars_int
 	else:
 		_visible_chars_float = float(start_chars)
 		_visible_chars_int = start_chars
-
-	active_rich.visible_characters = _visible_chars_int
+		active_rich.visible_characters = _visible_chars_int
 	_ruby_layout_dirty = true
 	_refresh_dialog_opacity()
 	sync_mode_buttons()
@@ -1320,7 +1561,7 @@ func _layout_ruby_labels() -> void:
 
 	var rich := _get_active_rich()
 	var pool := _get_active_ruby_pool()
-	var font_sz := BASE_NVL_FONT_SIZE if _novel_mode else BASE_ADV_FONT_SIZE
+	var font_sz := _active_nvl_font_size if _novel_mode else _active_adv_font_size
 	var parsed := rich.get_parsed_text()
 	var total_parsed := parsed.length()
 	if total_parsed == 0:
@@ -1339,7 +1580,7 @@ func _layout_ruby_labels() -> void:
 			vis_to_raw.append(idx)
 
 	var max_w := maxf(rich.size.x, 120.0)
-	var sep_px := float(NVL_LINE_SEPARATION if _novel_mode else ADV_LINE_SEPARATION)
+	var sep_px := float(_active_nvl_line_sep if _novel_mode else _active_adv_line_sep)
 	var line_step := _font.get_height(font_sz) + sep_px
 
 	# 若首帧尚未完成原生排版（get_character_line 仍返回 -1），使用同字体等宽/变宽精确贪心断行兜底
@@ -1410,15 +1651,15 @@ func _layout_ruby_labels() -> void:
 			base_w = maxf(_font.get_string_size(base_seg_str, HORIZONTAL_ALIGNMENT_LEFT, -1, font_sz).x, float(font_sz) * 0.6)
 			line_y = float(line_idx) * line_step
 
-		var ruby_sz := _font.get_string_size(ruby_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, RUBY_FONT_SIZE)
+		var ruby_sz := _font.get_string_size(ruby_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, _active_ruby_font_size)
 		var label_w := maxf(ruby_sz.x + 4.0, base_w)
 		var center_x := prefix_w + base_w * 0.5
 		var pos_x := clampf(center_x - label_w * 0.5, 0.0, maxf(max_w - label_w, 0.0))
-		var pos_y := line_y - float(RUBY_FONT_SIZE) - 2.0
+		var pos_y := line_y - float(_active_ruby_font_size) - 2.0
 
 		lbl.text = ruby_txt
 		lbl.position = Vector2(pos_x, pos_y)
-		lbl.size = Vector2(label_w, float(RUBY_FONT_SIZE) + 4.0)
+		lbl.size = Vector2(label_w, float(_active_ruby_font_size) + 4.0)
 		var col_hex := str(entry.get("color_hex", ""))
 		if not col_hex.is_empty():
 			lbl.add_theme_color_override("font_color", Color(col_hex))
@@ -1447,7 +1688,7 @@ func _update_ruby_visibility() -> void:
 func _process(delta: float) -> void:
 	if not _hud_enabled:
 		return
-	_step_fw_anim_patches(delta)
+	_step_fw_mask_sync()
 	if _ruby_layout_dirty:
 		_layout_ruby_labels()
 
@@ -1464,30 +1705,43 @@ func _process(delta: float) -> void:
 		var prefs := _get_prefs()
 		var raw_cps := float(prefs.get("text_speed_cps", 45))
 		if raw_cps <= 0.0:
-			complete_typing_instantly()
-			_update_wait_icon(delta, not _novel_mode and _total_visible_chars > 0)
+			# 瞬间显示模式仍须尊重行内 \@ (wait_click) 停顿，避免瞬间模式/Auto 下瞬跳越过 \@
+			if _advance_instant_to_next_wait():
+				_update_wait_icon(delta, true)
+			else:
+				complete_typing_instantly()
+				_update_wait_icon(delta, not _novel_mode and _total_visible_chars > 0)
 			return
 		var cps := maxf(raw_cps, 1.0)
 		var next_f := minf(_visible_chars_float + cps * delta, float(_total_visible_chars))
 		var next_i := int(floor(next_f))
 
-		# 检查行内 wait_click 与 pause 断点
+		# 按 char_idx 先后顺序检查行内 wait_click 与 pause 断点（防止大帧间隔下后置 \@ 跳过前置 \w）
+		var hit_wait: Dictionary = {}
+		var hit_wait_idx := 2147483647
 		for w in _wait_points:
 			if not bool(w["consumed"]) and next_i >= int(w["char_idx"]):
-				w["consumed"] = true
-				next_i = int(w["char_idx"])
-				next_f = float(next_i)
-				_waiting_inline_click = true
-				break
+				if int(w["char_idx"]) < hit_wait_idx:
+					hit_wait_idx = int(w["char_idx"])
+					hit_wait = w
+		var hit_pause: Dictionary = {}
+		var hit_pause_idx := 2147483647
+		for p in _pause_points:
+			if not bool(p["triggered"]) and next_i >= int(p["char_idx"]):
+				if int(p["char_idx"]) < hit_pause_idx:
+					hit_pause_idx = int(p["char_idx"])
+					hit_pause = p
 
-		if not _waiting_inline_click:
-			for p in _pause_points:
-				if not bool(p["triggered"]) and next_i >= int(p["char_idx"]):
-					p["triggered"] = true
-					next_i = int(p["char_idx"])
-					next_f = float(next_i)
-					_pause_remaining_sec = float(p["pause_ms"]) / 1000.0
-					break
+		if not hit_pause.is_empty() and hit_pause_idx < hit_wait_idx:
+			hit_pause["triggered"] = true
+			next_i = hit_pause_idx
+			next_f = float(next_i)
+			_pause_remaining_sec = float(hit_pause["pause_ms"]) / 1000.0
+		elif not hit_wait.is_empty():
+			hit_wait["consumed"] = true
+			next_i = hit_wait_idx
+			next_f = float(next_i)
+			_waiting_inline_click = true
 
 		_visible_chars_float = next_f
 		if next_i != _visible_chars_int:
@@ -1501,15 +1755,62 @@ func _process(delta: float) -> void:
 		_update_wait_icon(delta, not _novel_mode and _total_visible_chars > 0)
 
 
+func _advance_instant_to_next_wait() -> bool:
+	var best_w: Dictionary = {}
+	var best_idx := 2147483647
+	for w in _wait_points:
+		if not bool(w["consumed"]) and int(w["char_idx"]) < best_idx:
+			best_idx = int(w["char_idx"])
+			best_w = w
+	if best_w.is_empty():
+		return false
+	best_w["consumed"] = true
+	for p in _pause_points:
+		if int(p["char_idx"]) <= best_idx:
+			p["triggered"] = true
+	_visible_chars_int = clampi(best_idx, 0, _total_visible_chars)
+	_visible_chars_float = float(_visible_chars_int)
+	_pause_remaining_sec = 0.0
+	_waiting_inline_click = true
+	var active_rich := _get_active_rich()
+	if active_rich != null:
+		active_rich.visible_characters = _visible_chars_int
+	_update_ruby_visibility()
+	return true
+
+
+func _is_runtime_save_blocked() -> bool:
+	if _runtime == null:
+		return false
+	var st: Dictionary = _runtime.call("get_vm_state") if _runtime.has_method("get_vm_state") else {}
+	var is_rec := bool(st.get("recollection_mode", false))
+	var is_dave := _runtime.has_method("is_dave_sandbox_mode") and bool(_runtime.call("is_dave_sandbox_mode"))
+	return is_rec or is_dave or (_runtime.has_method("is_save_blocked") and bool(_runtime.call("is_save_blocked")))
+
+
 func _update_wait_icon(delta: float, show_icon: bool) -> void:
 	if _wait_icon == null:
 		return
 	if not show_icon or _is_meswnd02 or _window_mode == "meswnd02":
 		_wait_icon.visible = false
 		return
-	_wait_icon.visible = true
-	_wait_blink_phase += delta * 4.2
-	_wait_icon.modulate.a = 0.45 + 0.55 * absf(sin(_wait_blink_phase))
+	if not _wait_icon.visible:
+		_wait_icon.visible = true
+		_wait_icon_frame_idx = 0
+		_wait_icon_frame_timer = 0.0
+		if not _wait_icon_frames.is_empty():
+			_wait_icon.texture = _wait_icon_frames[0]
+			_wait_icon.modulate.a = 1.0
+	if _wait_icon_frames.size() > 1:
+		_wait_icon_frame_timer += delta
+		if _wait_icon_frame_timer >= WAIT_ICON_FRAME_SEC:
+			_wait_icon_frame_timer = fmod(_wait_icon_frame_timer, WAIT_ICON_FRAME_SEC)
+			_wait_icon_frame_idx = (_wait_icon_frame_idx + 1) % _wait_icon_frames.size()
+			_wait_icon.texture = _wait_icon_frames[_wait_icon_frame_idx]
+		_wait_icon.modulate.a = 1.0
+	else:
+		_wait_blink_phase += delta * 4.2
+		_wait_icon.modulate.a = 0.45 + 0.55 * absf(sin(_wait_blink_phase))
 
 
 func _get_prefs() -> Dictionary:
@@ -1540,16 +1841,37 @@ func sync_mode_buttons() -> void:
 	var is_skip := bool(st.get("skip_mode", false))
 	var is_auto := bool(st.get("auto_mode", false))
 	var is_rec := bool(st.get("recollection_mode", false))
+	var is_dave := _runtime.has_method("is_dave_sandbox_mode") and bool(_runtime.call("is_dave_sandbox_mode"))
+	var is_save_blocked := is_rec or is_dave or (_runtime.has_method("is_save_blocked") and bool(_runtime.call("is_save_blocked")))
 	var has_voice := not str(st.get("last_voice_name", "")).strip_edges().is_empty()
 	_set_tex_btn_active("skip", is_skip)
 	_set_tex_btn_active("auto", is_auto)
-	# 回想沙箱前端第一层硬锁：禁用 Q.Save / Q.Load 按钮
+	# 回想 / 戴夫沙箱前端硬锁：禁用 Q.Save / Q.Load 与第 9 键 Save；
+	# 第 9 键禁用态原盘为全透明占位（entry 308），在存档锁定或 Skip/Auto 禁用时直接隐藏并禁点。
 	if _quick_buttons.has("qsave"):
-		(_quick_buttons["qsave"] as BaseButton).disabled = is_rec
+		(_quick_buttons["qsave"] as BaseButton).disabled = is_save_blocked
 		_refresh_tex_btn_visual("qsave")
 	if _quick_buttons.has("qload"):
-		(_quick_buttons["qload"] as BaseButton).disabled = is_rec
+		(_quick_buttons["qload"] as BaseButton).disabled = is_save_blocked
 		_refresh_tex_btn_visual("qload")
+	if _quick_buttons.has("save"):
+		var save_btn := _quick_buttons["save"] as BaseButton
+		var save_disabled := is_save_blocked or is_skip or is_auto
+		save_btn.disabled = save_disabled
+		var hide_on_dis := _quick_textures.has("save") and bool(_quick_textures["save"].get("hide_when_disabled", false))
+		if save_disabled and (is_save_blocked or hide_on_dis):
+			if _quick_textures.has("save"):
+				_quick_textures["save"]["hovered"] = false
+				_quick_textures["save"]["pressed"] = false
+			save_btn.visible = false
+			if _quick_visuals.has("save"):
+				var svtex := _quick_visuals["save"] as TextureRect
+				if svtex != null:
+					svtex.visible = false
+					svtex.texture = null
+		else:
+			save_btn.visible = _has_save_quick_btn and not _novel_mode
+			_refresh_tex_btn_visual("save")
 	if _quick_buttons.has("voice"):
 		(_quick_buttons["voice"] as BaseButton).disabled = not has_voice
 		_refresh_tex_btn_visual("voice")
@@ -1559,6 +1881,9 @@ func sync_mode_buttons() -> void:
 			_mode_badge.visible = true
 		elif is_auto:
 			_mode_badge.text = "● AUTO"
+			_mode_badge.visible = true
+		elif is_dave:
+			_mode_badge.text = "◈ 戴夫模式"
 			_mode_badge.visible = true
 		elif is_rec:
 			_mode_badge.text = "◈ 回想模式"
@@ -1602,15 +1927,29 @@ func get_ruby_debug_info() -> Array[Dictionary]:
 
 
 func get_typewriter_state() -> Dictionary:
+	var save_btn := _quick_buttons.get("save", null) as BaseButton
+	var voice_btn := _quick_buttons.get("voice", null) as BaseButton
 	return {
 		"plain_text": _plain_text,
 		"visible_chars": _visible_chars_int,
 		"total_chars": _total_visible_chars,
 		"complete": is_typing_complete(),
+		"waiting_inline_click": _waiting_inline_click,
 		"novel_mode": _novel_mode,
 		"window_mode": _window_mode,
 		"is_meswnd02": _is_meswnd02,
+		"is_hmwnd": _is_hmwnd,
+		"has_hmwnd": _has_hmwnd,
+		"active_mwnd_skin": _active_mwnd_skin,
+		"has_save_quick_btn": _has_save_quick_btn,
+		"save_btn_visible": save_btn != null and save_btn.visible,
+		"save_btn_disabled": save_btn != null and save_btn.disabled,
+		"voice_btn_disabled": voice_btn != null and voice_btn.disabled,
+		"is_720p_layout": _is_720p_layout,
+		"fw_y_bias": _fw_y_bias,
 		"wait_icon_visible": _wait_icon != null and _wait_icon.visible,
+		"wait_icon_frame_count": _wait_icon_frames.size(),
+		"wait_icon_frame_idx": _wait_icon_frame_idx,
 		"ui_hidden": _ui_hidden,
 		"frame_visible": _frame_visible,
 		"active_touches": _active_touches.size(),
@@ -1622,11 +1961,7 @@ func get_typewriter_state() -> Dictionary:
 # 对话框左侧头像 `fw` 槽位渲染与 Alpha 遮罩（从 StageLayer 迁移至 HudLayer AdvBox）
 # ==============================================================================
 
-func set_mouth_anim_active(active: bool) -> void:
-	_mouth_anim_active = active
-
-
-## 消费 stage_delta 中的 `fw_*` 槽位（增删/改坐标/持续动效/补间/抖动/眼眨/口型），严格 0 add_child。
+## 消费 stage_delta 中的 `fw_*` 槽位（增删/改坐标/持续动效/补间/抖动），严格 0 add_child。
 func apply_fw_stage_delta(stage_delta: Dictionary) -> void:
 	if _runtime == null or not bool(stage_delta.get("changed", false)):
 		return
@@ -1682,24 +2017,12 @@ func _clear_fw_slot(slot_key: String) -> void:
 	_kill_fw_tweens(s)
 	var root: Control = s["root"]
 	var sprite: TextureRect = s["sprite"]
-	var blink: TextureRect = s["blink"]
-	var lip: TextureRect = s["lip"]
 	root.visible = false
 	sprite.texture = null
 	sprite.material = null
-	blink.visible = false
-	blink.texture = null
-	blink.material = null
-	lip.visible = false
-	lip.texture = null
-	lip.material = null
 	s["active"] = false
 	s["asset"] = ""
 	s["meta"] = {}
-	s["has_blink"] = false
-	s["blink_closing"] = false
-	s["lip_frames"] = []
-	s["lip_index"] = -1
 
 
 func _kill_fw_tweens(s: Dictionary) -> void:
@@ -1756,7 +2079,6 @@ func _apply_fw_slot_upsert(slot_dict: Dictionary) -> void:
 		s["asset"] = asset
 		s["meta"] = tex_res
 		s["active"] = true
-		_setup_fw_anim_patches(slot_key, s, asset, int(tex_res.get("bbox_x", 0)), int(tex_res.get("bbox_y", 0)))
 
 	# 按 meswnd.fes #FACEINFO / #MES_SETFACE 原厂公式计算 fpl 内局部坐标：
 	# local_anchor = (fbase - fpl.pos) + (script_x, script_y + fw_y_bias)
@@ -1798,49 +2120,6 @@ func _apply_fw_slot_upsert(slot_dict: Dictionary) -> void:
 		float(slot_dict.get("tone_b", 1.0))
 	)
 	_update_fw_mask_materials(s)
-
-
-func _setup_fw_anim_patches(slot_key: String, s: Dictionary, asset_spec: String, bbox_x: int, bbox_y: int) -> void:
-	var blink_node: TextureRect = s["blink"]
-	var lip_node: TextureRect = s["lip"]
-	blink_node.visible = false
-	blink_node.texture = null
-	lip_node.visible = false
-	lip_node.texture = null
-	s["has_blink"] = false
-	s["blink_closing"] = false
-	s["lip_frames"] = []
-	s["lip_index"] = -1
-
-	if not asset_spec.contains(","):
-		return
-	var res: Dictionary = _runtime.call("acquire_sprite_anim_patches", slot_key, asset_spec, bbox_x, bbox_y)
-	if not bool(res.get("ok", false)):
-		return
-
-	var blink_var: Variant = res.get("blink", null)
-	if blink_var is Dictionary:
-		var btex: Texture2D = blink_var.get("texture", null)
-		if btex != null:
-			blink_node.texture = btex
-			blink_node.position = Vector2(float(blink_var.get("local_x", 0)), float(blink_var.get("local_y", 0)))
-			blink_node.size = Vector2(float(blink_var.get("width", btex.get_width())), float(blink_var.get("height", btex.get_height())))
-			s["has_blink"] = true
-			s["blink_timer"] = _rng.randf_range(1.8, 4.0)
-
-	var lips_var: Variant = res.get("lips", [])
-	if lips_var is Array and not lips_var.is_empty():
-		var frame_arr: Array = []
-		for lp in lips_var:
-			if lp is Dictionary:
-				var ltex: Texture2D = lp.get("texture", null)
-				if ltex != null:
-					frame_arr.append({
-						"texture": ltex,
-						"pos": Vector2(float(lp.get("local_x", 0)), float(lp.get("local_y", 0))),
-						"size": Vector2(float(lp.get("width", ltex.get_width())), float(lp.get("height", ltex.get_height()))),
-					})
-		s["lip_frames"] = frame_arr
 
 
 func _apply_fw_slot_shake(m: Dictionary) -> void:
@@ -1952,31 +2231,25 @@ func _update_fw_mask_materials(s: Dictionary) -> void:
 	var cm_int := int(s.get("color_mode", 0))
 	var tone_v: Vector3 = s.get("tone_rgb", Vector3(1.0, 1.0, 1.0))
 
-	var pairs := [
-		[s["sprite"], s["mat_main"]],
-		[s["blink"], s["mat_blink"]],
-		[s["lip"], s["mat_lip"]],
-	]
-	for pair in pairs:
-		var node: TextureRect = pair[0]
-		var mat: ShaderMaterial = pair[1]
-		if mat == null:
-			continue
-		# 精确计入 root.scale 与 root.pivot_offset，使缩放头像时采样 fpl 遮罩 UV 零偏移
-		var local_tl := spivot.position + node.position
-		var fpl_tl := root.position + piv + (local_tl - piv) * sc
-		var fpl_sz := node.size * sc
-		mat.set_shader_parameter("mask_tex", _fw_mask_tex)
-		mat.set_shader_parameter("has_mask", has_mask)
-		mat.set_shader_parameter("fpl_size", _fpl_rect.size)
-		mat.set_shader_parameter("sprite_offset", fpl_tl)
-		mat.set_shader_parameter("sprite_size", fpl_sz)
-		mat.set_shader_parameter("color_mode", cm_int)
-		mat.set_shader_parameter("tone_rgb", tone_v)
-		node.material = mat
+	var node: TextureRect = s["sprite"]
+	var mat: ShaderMaterial = s["mat_main"]
+	if mat == null:
+		return
+	# 精确计入 root.scale 与 root.pivot_offset，使缩放头像时采样 fpl 遮罩 UV 零偏移
+	var local_tl := spivot.position + node.position
+	var fpl_tl := root.position + piv + (local_tl - piv) * sc
+	var fpl_sz := node.size * sc
+	mat.set_shader_parameter("mask_tex", _fw_mask_tex)
+	mat.set_shader_parameter("has_mask", has_mask)
+	mat.set_shader_parameter("fpl_size", _fpl_rect.size)
+	mat.set_shader_parameter("sprite_offset", fpl_tl)
+	mat.set_shader_parameter("sprite_size", fpl_sz)
+	mat.set_shader_parameter("color_mode", cm_int)
+	mat.set_shader_parameter("tone_rgb", tone_v)
+	node.material = mat
 
 
-func _step_fw_anim_patches(delta: float) -> void:
+func _step_fw_mask_sync() -> void:
 	for slot_key in _fw_slots:
 		var s: Dictionary = _fw_slots[slot_key]
 		if not bool(s["active"]):
@@ -1988,47 +2261,6 @@ func _step_fw_anim_patches(delta: float) -> void:
 		var stw: Variant = s.get("shake_tween", null)
 		if stw is Tween and stw.is_valid():
 			need_mat_sync = true
-
-		if bool(s["has_blink"]):
-			var bt: float = float(s["blink_timer"]) - delta
-			var blink_node: TextureRect = s["blink"]
-			if bt <= 0.0:
-				if bool(s["blink_closing"]):
-					s["blink_closing"] = false
-					blink_node.visible = false
-					s["blink_timer"] = _rng.randf_range(2.8, 5.4)
-				else:
-					s["blink_closing"] = true
-					blink_node.visible = true
-					s["blink_timer"] = 0.12
-					need_mat_sync = true
-			else:
-				s["blink_timer"] = bt
-
-		var lip_frames: Array = s["lip_frames"]
-		if not lip_frames.is_empty():
-			var lip_node: TextureRect = s["lip"]
-			if _mouth_anim_active:
-				var lt: float = float(s["lip_timer"]) - delta
-				if lt <= 0.0:
-					s["lip_timer"] = 0.11
-					var next_idx: int = (int(s["lip_index"]) + 1) % (lip_frames.size() + 1)
-					s["lip_index"] = next_idx
-					if next_idx == 0:
-						lip_node.visible = false
-					else:
-						var frame_info: Dictionary = lip_frames[next_idx - 1]
-						lip_node.texture = frame_info["texture"]
-						lip_node.position = frame_info["pos"]
-						lip_node.size = frame_info["size"]
-						lip_node.visible = true
-						need_mat_sync = true
-				else:
-					s["lip_timer"] = lt
-			elif lip_node.visible:
-				lip_node.visible = false
-				s["lip_index"] = -1
-
 		if need_mat_sync:
 			_update_fw_mask_materials(s)
 
@@ -2070,6 +2302,10 @@ func get_quick_btn_visual_debug(action_id: String) -> Dictionary:
 func _exit_tree() -> void:
 	clear_fw_slots()
 	_fw_mask_tex = null
+	_wait_icon_frames.clear()
+	if _wait_icon != null:
+		_wait_icon.texture = null
+	_mwnd_skin_cache.clear()
 	for k in _quick_visuals:
 		var vt := _quick_visuals[k] as TextureRect
 		if vt != null:

@@ -19,6 +19,8 @@ const MetaLogPanelScript := preload("res://scripts/meta_log_panel.gd")
 const MetaExtraPanelScript := preload("res://scripts/meta_extra_panel.gd")
 const MetaScenarioSelectPanelScript := preload("res://scripts/meta_scenario_select_panel.gd")
 const MetaShortStoryPanelScript := preload("res://scripts/meta_short_story_panel.gd")
+const MetaG3StartSelectPanelScript := preload("res://scripts/meta_g3_start_select_panel.gd")
+const MetaG3DaveSelectPanelScript := preload("res://scripts/meta_g3_dave_select_panel.gd")
 
 const DEFAULT_INTRO_SLIDES := [
 	{"asset": "fwlogo", "entry": 0, "hold_sec": 1.1, "label": "Frontwing"},
@@ -40,13 +42,16 @@ var _audio_mgr: Node = null
 var _font: Font = null
 var _logical_size := Vector2(1024.0, 576.0)
 
-# 预建元系统面板与第二部独有面板（全部在 _ready 一次性实例化，运行期严格 0 add_child）
+# 预建元系统面板与第二/三部独有面板（全部在 _ready 一次性实例化，运行期严格 0 add_child）
 var save_load_panel: MetaSaveLoadPanelScript = null
 var config_panel: MetaConfigPanelScript = null
 var log_panel: MetaLogPanelScript = null
 var extra_panel: MetaExtraPanelScript = null
 var scenario_select_panel: MetaScenarioSelectPanelScript = null
 var short_story_panel: MetaShortStoryPanelScript = null
+var g3_start_select_panel: MetaG3StartSelectPanelScript = null
+var g3_dave_select_panel: MetaG3DaveSelectPanelScript = null
+var _title_active_bg_entry: int = 0
 
 var _intro_slides: Array[Dictionary] = []
 var _profile_meta: Dictionary = {}
@@ -117,6 +122,12 @@ func _build_meta_panels() -> void:
 
 	short_story_panel = MetaShortStoryPanelScript.new()
 	add_child(short_story_panel)
+
+	g3_start_select_panel = MetaG3StartSelectPanelScript.new()
+	add_child(g3_start_select_panel)
+
+	g3_dave_select_panel = MetaG3DaveSelectPanelScript.new()
+	add_child(g3_dave_select_panel)
 
 	save_load_panel = MetaSaveLoadPanelScript.new()
 	add_child(save_load_panel)
@@ -602,6 +613,28 @@ func show_byoa_guide(report: Dictionary) -> void:
 			ogv_found,
 			ogv_total,
 		]
+	elif profile_id == "grisaia3":
+		var has_dual_img := bool(report.get("has_dual_image", false))
+		if _byoa_title_lbl != null:
+			_byoa_title_lbl.text = "《灰色的乐园》首次启动 · 外置资产导入指引 (BYOA)"
+		if _byoa_steps_lbl != null:
+			_byoa_steps_lbl.text = (
+				"本应用采用壳肉分离架构（不含版权封包），请按以下步骤导入第三部游戏资产：\n"
+				+ "1. 打开 iPhone / iPad 自带「文件」App → 浏览 →「我的 iPhone」→「灰色的乐园」；\n"
+				+ "2. 将电脑上的「乐园」文件夹完整拷贝至此目录（支持 乐园/、byoa/grisaia3/ 或根目录平铺，\n"
+				+ "   需含 image.lst、image00.int、image01.int、scene.int、bgm.int、se.int、config.int、fes.int 及\n"
+				+ "   完整 12 卷 pcm_a..l.int 语音包，可选 movie/*.ogv 17 条过场与演出视频）；\n"
+				+ "3. 拷贝完成后切回本应用将自动重新扫描，或点击下方按钮立即启动。"
+			)
+		_byoa_progress_lbl.text = "已识别 %d/%d 核心包 | 双卷图包：%s | 语音包：%d/%d | 影片：%d/%d" % [
+			found_pkgs,
+			total_pkgs,
+			"已就绪" if has_dual_img else "缺失",
+			pcm_found,
+			pcm_total,
+			ogv_found,
+			ogv_total,
+		]
 	else:
 		if _byoa_title_lbl != null:
 			_byoa_title_lbl.text = "《灰色的果实》首次启动 · 外置资产导入指引 (BYOA)"
@@ -702,14 +735,18 @@ func setup(runtime_node: Node, logical_w: int = 1024, logical_h: int = 576, audi
 		scenario_select_panel.setup(runtime_node, logical_w, logical_h, audio_mgr)
 	if short_story_panel != null:
 		short_story_panel.setup(runtime_node, logical_w, logical_h, audio_mgr)
+	if g3_start_select_panel != null:
+		g3_start_select_panel.setup(runtime_node, logical_w, logical_h, audio_mgr)
+	if g3_dave_select_panel != null:
+		g3_dave_select_panel.setup(runtime_node, logical_w, logical_h, audio_mgr)
 	if save_load_panel != null:
-		save_load_panel.setup(runtime_node, audio_mgr)
+		save_load_panel.setup(runtime_node, audio_mgr, logical_w, logical_h)
 	if config_panel != null:
-		config_panel.setup(runtime_node, audio_mgr)
+		config_panel.setup(runtime_node, audio_mgr, logical_w, logical_h)
 	if log_panel != null:
-		log_panel.setup(runtime_node, audio_mgr)
+		log_panel.setup(runtime_node, audio_mgr, logical_w, logical_h)
 	if extra_panel != null:
-		extra_panel.setup(runtime_node, audio_mgr)
+		extra_panel.setup(runtime_node, audio_mgr, logical_w, logical_h)
 	refresh_title_buttons()
 
 
@@ -724,7 +761,7 @@ func _rebuild_intro_slides_from_profile() -> void:
 				continue
 			var hold := 1.4 if aname.begins_with("caution") else 1.1
 			var lbl := aname.to_upper()
-			if aname == "fwlogo" or aname == "logo":
+			if aname == "fwlogo" or aname == "logo" or aname == "sys_fwlogo":
 				lbl = "Frontwing"
 			elif aname == "10thlogo":
 				lbl = "Frontwing 10th Anniversary"
@@ -760,10 +797,27 @@ func refresh_title_buttons() -> void:
 func _relayout_title_for_viewport() -> void:
 	if _title_vbox == null:
 		return
-	var ui_scale := minf(_logical_size.x / 1024.0, _logical_size.y / 576.0)
-	_title_vbox.scale = Vector2(ui_scale, ui_scale)
-	var scaled_w := 300.0 * ui_scale
-	_title_vbox.position = Vector2((_logical_size.x - scaled_w) * 0.5, _logical_size.y * (326.0 / 576.0))
+	var use_720p := _logical_size.x >= 1280.0
+	if use_720p:
+		_title_vbox.scale = Vector2.ONE
+		_title_vbox.size = Vector2(360.0, 260.0)
+		_title_vbox.position = Vector2((_logical_size.x - 360.0) * 0.5, 412.0)
+		_title_vbox.add_theme_constant_override("separation", 8)
+		for btn in _title_buttons.values():
+			var b: Button = btn
+			b.custom_minimum_size = Vector2(360.0, 44.0)
+			b.add_theme_font_size_override("font_size", 22)
+	else:
+		var ui_scale := minf(_logical_size.x / 1024.0, _logical_size.y / 576.0)
+		_title_vbox.scale = Vector2(ui_scale, ui_scale)
+		_title_vbox.size = Vector2(300.0, 212.0)
+		var scaled_w := 300.0 * ui_scale
+		_title_vbox.position = Vector2((_logical_size.x - scaled_w) * 0.5, _logical_size.y * (326.0 / 576.0))
+		_title_vbox.add_theme_constant_override("separation", 6)
+		for btn in _title_buttons.values():
+			var b: Button = btn
+			b.custom_minimum_size = Vector2(300.0, 36.0)
+			b.add_theme_font_size_override("font_size", 20)
 
 
 func _load_vfs_title_and_modal_assets() -> void:
@@ -773,17 +827,25 @@ func _load_vfs_title_and_modal_assets() -> void:
 		tr.texture = null
 		tr.visible = false
 
-	# 按 Profile 动态顺序加载 title.hg3 图层（G1: [0,1,2,3,4,5]；G2: [3,4,5] 绝不误读 0..2）
+	# 按 GameProfile 动态加载标题贴图（G1/G2: title.hg3；G3: sys_title.hg3 + 动态底图 10..=13）
+	var title_asset := str(_profile_meta.get("title_hg3_asset", "title")).strip_edges()
+	if title_asset.is_empty():
+		title_asset = "title"
+	var has_dyn_bg := bool(_profile_meta.get("has_dynamic_title_bg", false))
 	var entries_var: Variant = _profile_meta.get("title_bg_entries", PackedInt32Array([0, 1, 2, 3, 4, 5]))
 	var entries: PackedInt32Array = entries_var if (entries_var is PackedInt32Array and not (entries_var as PackedInt32Array).is_empty()) else PackedInt32Array([0, 1, 2, 3, 4, 5])
 	for idx in range(mini(entries.size(), _title_bg_layers.size())):
 		var eid := int(entries[idx])
-		var res: Dictionary = _runtime.call("load_ui_hg3_entry", "title", eid)
+		if idx == 0 and has_dyn_bg and _runtime.has_method("resolve_g3_title_bg_entry"):
+			eid = int(_runtime.call("resolve_g3_title_bg_entry"))
+		if idx == 0:
+			_title_active_bg_entry = eid
+		var res: Dictionary = _runtime.call("load_ui_hg3_entry", title_asset, eid)
 		if bool(res.get("ok", false)):
 			var tex: Texture2D = res.get("texture", null)
 			if tex != null:
-				var cw := maxf(float(res.get("canvas_w", 1024)), 1.0)
-				var ch := maxf(float(res.get("canvas_h", 576)), 1.0)
+				var cw := maxf(float(res.get("canvas_w", _logical_size.x)), 1.0)
+				var ch := maxf(float(res.get("canvas_h", _logical_size.y)), 1.0)
 				var sx := _logical_size.x / cw
 				var sy := _logical_size.y / ch
 				var layer_rect := _title_bg_layers[idx]
@@ -899,6 +961,8 @@ func show_title() -> void:
 	hide_jump_confirm()
 	hide_generic_confirm()
 	close_all_meta_panels()
+	if bool(_profile_meta.get("has_dynamic_title_bg", false)):
+		_load_vfs_title_and_modal_assets()
 	refresh_title_buttons()
 	_title_root.visible = true
 
@@ -908,6 +972,10 @@ func close_all_meta_panels() -> void:
 		scenario_select_panel.close_panel()
 	if short_story_panel != null and short_story_panel.visible:
 		short_story_panel.close_panel()
+	if g3_start_select_panel != null and g3_start_select_panel.visible:
+		g3_start_select_panel.close_panel()
+	if g3_dave_select_panel != null and g3_dave_select_panel.visible:
+		g3_dave_select_panel.close_panel()
 	if save_load_panel != null and save_load_panel.visible:
 		save_load_panel.close_panel()
 	if config_panel != null and config_panel.visible:
@@ -1071,6 +1139,8 @@ func is_any_blocking_modal_open() -> bool:
 		or is_generic_confirm_visible()
 		or (scenario_select_panel != null and scenario_select_panel.visible)
 		or (short_story_panel != null and short_story_panel.visible)
+		or (g3_start_select_panel != null and g3_start_select_panel.visible)
+		or (g3_dave_select_panel != null and g3_dave_select_panel.visible)
 		or (save_load_panel != null and save_load_panel.visible)
 		or (config_panel != null and config_panel.visible)
 		or (log_panel != null and log_panel.visible)
@@ -1082,6 +1152,8 @@ func is_meta_panel_open() -> bool:
 	return (
 		(scenario_select_panel != null and scenario_select_panel.visible)
 		or (short_story_panel != null and short_story_panel.visible)
+		or (g3_start_select_panel != null and g3_start_select_panel.visible)
+		or (g3_dave_select_panel != null and g3_dave_select_panel.visible)
 		or (save_load_panel != null and save_load_panel.visible)
 		or (config_panel != null and config_panel.visible)
 		or (log_panel != null and log_panel.visible)
@@ -1125,6 +1197,10 @@ func get_title_loaded_layer_count() -> int:
 		if tr.visible and tr.texture != null:
 			cnt += 1
 	return cnt
+
+
+func get_title_active_bg_entry() -> int:
+	return _title_active_bg_entry
 
 
 func _exit_tree() -> void:

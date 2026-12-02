@@ -71,16 +71,22 @@ PROFILE_PROJECT_SETTINGS: dict[str, dict[str, str]] = {
         "name": "灰色的果实",
         "icon": "res://assets/icons/app_icon.png",
         "default_profile": "grisaia1",
+        "viewport_width": "1024",
+        "viewport_height": "576",
     },
     "grisaia2": {
         "name": "灰色的迷宫",
         "icon": "res://assets/icons/app_icon_g2.png",
         "default_profile": "grisaia2",
+        "viewport_width": "1024",
+        "viewport_height": "576",
     },
     "grisaia3": {
         "name": "灰色的乐园",
         "icon": "res://assets/icons/app_icon_g3.png",
         "default_profile": "grisaia3",
+        "viewport_width": "1280",
+        "viewport_height": "720",
     },
 }
 
@@ -104,6 +110,7 @@ def _patch_project_godot_text(orig: str, profile: str) -> str:
     lines = orig.splitlines(keepends=True)
     out: list[str] = []
     in_app = False
+    in_disp = False
     saw_name = False
     saw_icon = False
     saw_prof = False
@@ -126,6 +133,7 @@ def _patch_project_godot_text(orig: str, profile: str) -> str:
             if in_app:
                 _flush_missing()
             in_app = stripped == "[application]"
+            in_disp = stripped == "[display]"
             out.append(line)
             continue
         if in_app:
@@ -140,6 +148,13 @@ def _patch_project_godot_text(orig: str, profile: str) -> str:
             if stripped.startswith("config/grisaia_default_profile="):
                 out.append(f'config/grisaia_default_profile="{spec["default_profile"]}"\n')
                 saw_prof = True
+                continue
+        if in_disp:
+            if stripped.startswith("window/size/viewport_width="):
+                out.append(f'window/size/viewport_width={spec["viewport_width"]}\n')
+                continue
+            if stripped.startswith("window/size/viewport_height="):
+                out.append(f'window/size/viewport_height={spec["viewport_height"]}\n')
                 continue
         out.append(line)
     if in_app:
@@ -255,9 +270,15 @@ def validate_pck(pck_path: Path, profile: str = "grisaia1") -> dict[str, Any]:
     if parsed["file_count"] == 0:
         errors.append("PCK 条目数为 0")
 
-    has_text_fix = "patch/grisaia1/text_fix.json" in lower_paths
+    has_text_fix = (
+        ("patch/grisaia3/text_fix.json" in lower_paths)
+        if prof == "grisaia3"
+        else ("patch/grisaia1/text_fix.json" in lower_paths)
+    )
     if prof == "grisaia1" and not has_text_fix:
         errors.append("PCK 缺少关键汉化修正表: patch/grisaia1/text_fix.json")
+    if prof == "grisaia3" and not has_text_fix:
+        errors.append("PCK 缺少第三部关键汉化修正表: patch/grisaia3/text_fix.json")
 
     icon_base = "app_icon_g2.png" if prof == "grisaia2" else ("app_icon_g3.png" if prof == "grisaia3" else "app_icon.png")
     has_icon_raw = f"assets/icons/{icon_base}" in lower_paths or "assets/icons/app_icon.png" in lower_paths
@@ -278,6 +299,11 @@ def validate_pck(pck_path: Path, profile: str = "grisaia1") -> dict[str, Any]:
             alt_gdc = req_script + "c"
             if req_script not in lower_paths and alt_gdc not in lower_paths:
                 errors.append(f"PCK 缺少第二部独有界面脚本: {req_script}")
+    if prof == "grisaia3":
+        for req_script in ("scripts/meta_g3_start_select_panel.gd", "scripts/meta_g3_dave_select_panel.gd"):
+            alt_gdc = req_script + "c"
+            if req_script not in lower_paths and alt_gdc not in lower_paths:
+                errors.append(f"PCK 缺少第三部独有界面脚本: {req_script}")
 
     has_font = any(
         p.startswith("assets/fonts/") and (p.endswith(".ttf") or p.endswith(".ttf.import"))

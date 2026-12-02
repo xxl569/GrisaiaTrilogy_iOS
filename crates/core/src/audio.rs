@@ -1,6 +1,6 @@
 //! CatSystem2 音频通道路由（8+ 路分角色语音 + BGM 整曲循环 + 多槽位 SE）与增量音频指令。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +30,8 @@ const DEFAULT_PREFIX_CHANNELS: &[(&str, i32)] = &[
 #[derive(Debug, Clone)]
 pub struct VoiceChannelRouter {
     prefix_to_channel: BTreeMap<String, i32>,
+    /// 受写保护的核心前缀集合（来自 `GameProfile.default_voice_prefix_channels`，严禁被 `nametable.csv` 合声/别名行覆写劫持）。
+    protected_prefixes: BTreeSet<String>,
     speaker_to_channel: BTreeMap<String, i32>,
     fallback_channel: i32,
 }
@@ -44,24 +46,32 @@ impl VoiceChannelRouter {
     /// 构造兼容旧版签名的默认路由器（不推荐在多作品引擎运行期直接调用）。
     pub fn new() -> Self {
         let mut prefix_to_channel = BTreeMap::new();
+        let mut protected_prefixes = BTreeSet::new();
         for &(p, ch) in DEFAULT_PREFIX_CHANNELS {
-            prefix_to_channel.insert(p.to_string(), ch);
+            let key = p.to_string();
+            prefix_to_channel.insert(key.clone(), ch);
+            protected_prefixes.insert(key);
         }
         Self {
             prefix_to_channel,
+            protected_prefixes,
             speaker_to_channel: BTreeMap::new(),
             fallback_channel: 11,
         }
     }
 
-    /// 严格按 `GameProfile` 构造角色语音路由器（按作品物理隔离通道映射，移除跨作品 `"mob"` 截胡）。
+    /// 严格按 `GameProfile` 构造角色语音路由器（按作品物理隔离通道映射，并对核心前缀开启写保护）。
     pub fn for_profile(profile: &GameProfile) -> Self {
         let mut prefix_to_channel = BTreeMap::new();
+        let mut protected_prefixes = BTreeSet::new();
         for &(p, ch) in profile.default_voice_prefix_channels {
-            prefix_to_channel.insert(p.to_ascii_lowercase(), ch);
+            let key = p.to_ascii_lowercase();
+            prefix_to_channel.insert(key.clone(), ch);
+            protected_prefixes.insert(key);
         }
         Self {
             prefix_to_channel,
+            protected_prefixes,
             speaker_to_channel: BTreeMap::new(),
             fallback_channel: profile.fallback_voice_channel,
         }
@@ -86,8 +96,10 @@ impl VoiceChannelRouter {
     fn merge_nametable(&mut self, entries: &[NameTableEntry]) {
         for e in entries {
             let p = e.voice_prefix.trim().to_ascii_lowercase();
-            // `oth` 为 CS2 通用占位前缀（代表无专属文件前缀，须按具体前缀或说话人名路由），严禁写入前缀表污染全局
-            if !p.is_empty() && p != "oth" {
+            // 1. `oth` 为 CS2 通用占位前缀，严禁写入前缀表污染全局；
+            // 2. 受 Profile 写保护的核心前缀（如 G3 `jb->6`、`mx->10`、`my->9`）严禁被 `nametable.csv`
+            //    合声/神秘人行（如 L20 `8,"？？？","MX"`、L438/L462 `9,"ＪＢ・千鶴","JB"`）覆写劫持。
+            if !p.is_empty() && p != "oth" && !self.protected_prefixes.contains(&p) {
                 self.prefix_to_channel.insert(p, e.char_id);
             }
             let name = e.display_name.trim().to_string();
@@ -97,11 +109,11 @@ impl VoiceChannelRouter {
         }
     }
 
-    /// 根据语音文件名（如 `"AMA_ama_001_001"` / `"mob1_amaness1_004"` / `"osu_yuj_003_001"`）
+    /// 根据语音文件名（如 `"AMA_ama_001_001"` / `"mob1_amaness1_004"` / `"MYA_bla_001_001"` / `"MXRE_..."`）
     /// 与当前说话人名解析角色音轨通道 ID。
     pub fn resolve_channel(&self, pcm_name: &str, speaker: &str) -> i32 {
         let lower = pcm_name.trim().to_ascii_lowercase();
-        // 1. 优先精确匹配完整一级前缀（如 `mob1`, `mob2`, `yum`, `jb`, `osu`, `nya`）
+        // 1. 优先精确匹配完整一级前缀（如 `mob1`, `mob2`, `yum`, `jb`, `osu`, `nya`, `my`, `mx`）
         let head = lower.split('_').next().unwrap_or("");
         if let Some(&ch) = self.prefix_to_channel.get(head) {
             return ch;
@@ -117,6 +129,12 @@ impl VoiceChannelRouter {
         // 前 3 字母模糊匹配（仅在精确前缀未命中时回退，且表内无 `"mob"` 截胡项）
         if head.len() >= 3 {
             if let Some(&ch) = self.prefix_to_channel.get(&head[..3]) {
+                return ch;
+            }
+        }
+        // 前 2 字母模糊匹配（覆盖 G3 全部 27 种 `my*`/`mx*` 含 4 字母 `mxre` -> `my->9`/`mx->10`）
+        if head.len() >= 2 {
+            if let Some(&ch) = self.prefix_to_channel.get(&head[..2]) {
                 return ch;
             }
         }

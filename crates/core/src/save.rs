@@ -315,6 +315,21 @@ impl GlobalState {
             || self.global_vars.get(&525).copied().unwrap_or(0) > 0
     }
 
+    /// 判断第三部 `startselect` 4 栏是否已全开放（原盘首周目 `$525==0` 仅开序章/正篇 `bla_001A`；
+    /// 通关置 `$525!=0` 或玩家在设置页开启「一键全解锁」`preview_unlock_all` 后全开 4 栏，绝不篡改真实 `$525`）。
+    pub fn is_startselect_unlocked(&self) -> bool {
+        self.prefs.preview_unlock_all
+            || self.global_vars.get(&525).copied().unwrap_or(0) != 0
+    }
+
+    /// 判断指定戴夫频道单篇是否可点击（受 `preview_unlock_all` 无损放行，不篡改 `$721`）。
+    pub fn is_dave_episode_unlocked(&self, pred: UnlockPredicate) -> bool {
+        if self.prefs.preview_unlock_all {
+            return true;
+        }
+        self.eval_unlock_predicate(pred)
+    }
+
     /// 判断指定 CG 分组是否可展示（`preview_unlock_all` 仅内存放行）。
     pub fn is_cg_group_unlocked(&self, group: &CgGroup) -> bool {
         if self.prefs.preview_unlock_all {
