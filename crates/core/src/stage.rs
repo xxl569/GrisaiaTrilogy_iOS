@@ -9,7 +9,7 @@
 //! 4. **G3 720p 坐标校准**：将第三部 `vram.xml` 中遗留的 `pl00..pl07` `(512, 288)` 动态校准为 `(640, 360)`，超大降采样 CG 逻辑尺寸不变。
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::Path;
 
 use flate2::write::ZlibEncoder;
@@ -189,6 +189,13 @@ pub enum ContinuousAnim {
         period_ms: u32,
         amp_x: f32,
         amp_y: f32,
+        start_clock_ms: u64,
+    },
+    /// 周期闭环样条路径移动（`mcspline <f0,x0,y0> <f1,x1,y1> ...`）：
+    /// 按各段耗时在控制点之间平滑余弦插值循环。
+    Spline {
+        /// 控制点序列：`(seg_duration_ms, target_x, target_y)`。
+        points: Vec<(u32, i32, i32)>,
         start_clock_ms: u64,
     },
 }
@@ -746,8 +753,8 @@ pub fn eval_slot_self_anims(st: &LayerSlotState, clock_ms: u64) -> LayerSlotStat
     let mut cur_alpha = st.alpha as f32;
 
     for anim in &st.continuous_anims {
-        match *anim {
-            ContinuousAnim::Move {
+        match anim {
+            &ContinuousAnim::Move {
                 period_ms,
                 start_x,
                 start_y,
@@ -761,7 +768,7 @@ pub fn eval_slot_self_anims(st: &LayerSlotState, clock_ms: u64) -> LayerSlotStat
                 cur_x = start_x as f32 + (end_x - start_x) as f32 * u;
                 cur_y = start_y as f32 + (end_y - start_y) as f32 * u;
             }
-            ContinuousAnim::Arc {
+            &ContinuousAnim::Arc {
                 period_ms,
                 start_deg,
                 end_deg,
@@ -777,7 +784,7 @@ pub fn eval_slot_self_anims(st: &LayerSlotState, clock_ms: u64) -> LayerSlotStat
                 cur_x += rx * (ang_rad.cos() - start_rad.cos());
                 cur_y += ry * (ang_rad.sin() - start_rad.sin());
             }
-            ContinuousAnim::ScaleCos {
+            &ContinuousAnim::ScaleCos {
                 period_x_ms,
                 period_y_ms,
                 from_sx,
@@ -798,7 +805,7 @@ pub fn eval_slot_self_anims(st: &LayerSlotState, clock_ms: u64) -> LayerSlotStat
                     cur_sy = from_sy + (to_sy - from_sy) * w;
                 }
             }
-            ContinuousAnim::ScaleSin {
+            &ContinuousAnim::ScaleSin {
                 period_x_ms,
                 period_y_ms,
                 from_sx,
@@ -819,7 +826,7 @@ pub fn eval_slot_self_anims(st: &LayerSlotState, clock_ms: u64) -> LayerSlotStat
                     cur_sy = from_sy + (to_sy - from_sy) * w;
                 }
             }
-            ContinuousAnim::Rot {
+            &ContinuousAnim::Rot {
                 period_z_ms,
                 start_clock_ms,
             } => {
@@ -828,7 +835,7 @@ pub fn eval_slot_self_anims(st: &LayerSlotState, clock_ms: u64) -> LayerSlotStat
                     cur_rot += (elapsed / period_z_ms as f32) * 360.0;
                 }
             }
-            ContinuousAnim::Fade {
+            &ContinuousAnim::Fade {
                 period_ms,
                 from_alpha,
                 to_alpha,
@@ -840,7 +847,7 @@ pub fn eval_slot_self_anims(st: &LayerSlotState, clock_ms: u64) -> LayerSlotStat
                 let w = 0.5 * (1.0 - (std::f32::consts::TAU * u).cos());
                 cur_alpha = from_alpha as f32 + (to_alpha as f32 - from_alpha as f32) * w;
             }
-            ContinuousAnim::Shake {
+            &ContinuousAnim::Shake {
                 period_ms,
                 amp_x,
                 amp_y,
@@ -852,6 +859,33 @@ pub fn eval_slot_self_anims(st: &LayerSlotState, clock_ms: u64) -> LayerSlotStat
                 let s = (std::f32::consts::TAU * u).sin();
                 cur_x += amp_x * s;
                 cur_y += amp_y * (std::f32::consts::TAU * u * 1.37).cos();
+            }
+            ContinuousAnim::Spline {
+                points,
+                start_clock_ms,
+            } => {
+                if !points.is_empty() {
+                    let total_ms: u64 = points
+                        .iter()
+                        .map(|(dur, _, _)| (*dur).max(1) as u64)
+                        .sum::<u64>()
+                        .max(1);
+                    let mut rem = clock_ms.saturating_sub(*start_clock_ms) % total_ms;
+                    let n = points.len();
+                    for idx in 0..n {
+                        let seg_ms = points[idx].0.max(1) as u64;
+                        if rem < seg_ms || idx + 1 == n {
+                            let prev = if idx == 0 { points[n - 1] } else { points[idx - 1] };
+                            let curr = points[idx];
+                            let u = (rem as f32 / seg_ms as f32).clamp(0.0, 1.0);
+                            let w = 0.5 * (1.0 - (std::f32::consts::PI * u).cos());
+                            cur_x = prev.1 as f32 + (curr.1 - prev.1) as f32 * w;
+                            cur_y = prev.2 as f32 + (curr.2 - prev.2) as f32 * w;
+                            break;
+                        }
+                        rem -= seg_ms;
+                    }
+                }
             }
         }
     }
@@ -1137,6 +1171,47 @@ pub fn compose_sprite_from_vfs(
         Vec::with_capacity(paths.len());
     for p in &paths {
         let bytes = vfs.read_bytes(p)?;
+        let stem = extract_asset_stem(p);
+        let meta_opts = Hg3DecodeOptions {
+            decode_pixels: false,
+            downsample_oversized: false,
+        };
+        if let Ok(meta_img) = Hg3Image::decode_with_options(&bytes, meta_opts) {
+            if let Some(meta_entry) = meta_img.entries.first() {
+                if let Some((pw, ph, rgba)) =
+                    resolve_evb_png_override_rgba(vfs, &stem, meta_entry.entry_id, 0)
+                {
+                    let st = meta_entry.stdinfo;
+                    let ats = extract_entry_ats(meta_entry);
+                    let logical_w = if st.width > 0 { st.width } else { pw };
+                    let logical_h = if st.height > 0 { st.height } else { ph };
+                    let pixel_scale = if logical_w > 0 {
+                        pw as f32 / logical_w as f32
+                    } else {
+                        1.0
+                    };
+                    let frame = Hg3DecodedFrame {
+                        tag_name: format!("evb_png_{}", meta_entry.entry_id),
+                        logical_w,
+                        logical_h,
+                        offset_x: st.offset_x,
+                        offset_y: st.offset_y,
+                        base_x: st.base_x,
+                        base_y: st.base_y,
+                        canvas_w: st.canvas_width,
+                        canvas_h: st.canvas_height,
+                        pixel_w: pw,
+                        pixel_h: ph,
+                        pixel_scale,
+                        non_lru: false,
+                        rgba,
+                    };
+                    decoded_layers.push((frame, ats));
+                    continue;
+                }
+            }
+        }
+
         let img = Hg3Image::decode(&bytes)?;
         let entry = img
             .entries
@@ -1573,15 +1648,114 @@ pub fn decode_hg3_entries_metadata(
     Ok(out)
 }
 
+/// 提取资产路径的小写裸文件名（去除目录前缀与 `.hg3`/`.png` 后缀）。
+pub fn extract_asset_stem(asset_or_path: &str) -> String {
+    let norm = asset_or_path.trim().replace('\\', "/").to_ascii_lowercase();
+    let file = norm.rsplit('/').next().unwrap_or(&norm);
+    file.strip_suffix(".hg3")
+        .or_else(|| file.strip_suffix(".png"))
+        .unwrap_or(file)
+        .to_string()
+}
+
+/// 构造第二部 EVB 汉化 PNG 覆写路径：`_pic/<asset>/<asset>_<eid>_<frame:03>.png`。
+pub fn evb_png_override_path(asset_stem: &str, entry_id: u32, frame_idx: usize) -> String {
+    let stem = extract_asset_stem(asset_stem);
+    format!("_pic/{stem}/{stem}_{entry_id}_{frame_idx:03}.png")
+}
+
+/// 将标准 PNG 字节流解码为 Top-Down `RGBA8` 紧凑像素缓冲 `(width, height, rgba)`。
+pub fn decode_png_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| Cs2Error::InvalidFormat(format!("PNG 头部解析失败: {e}")))?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| Cs2Error::InvalidFormat(format!("PNG 像素解码失败: {e}")))?;
+    let w = info.width;
+    let h = info.height;
+    let raw = &buf[..info.buffer_size()];
+    let pixel_count = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| Cs2Error::InvalidFormat("PNG 尺寸溢出".into()))?;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => {
+            let need = pixel_count * 4;
+            if raw.len() < need {
+                return Err(Cs2Error::Truncated("PNG RGBA 像素缓冲不足".into()));
+            }
+            raw[..need].to_vec()
+        }
+        png::ColorType::Rgb => {
+            let need = pixel_count * 3;
+            if raw.len() < need {
+                return Err(Cs2Error::Truncated("PNG RGB 像素缓冲不足".into()));
+            }
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for px in raw[..need].chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let need = pixel_count * 2;
+            if raw.len() < need {
+                return Err(Cs2Error::Truncated("PNG GA 像素缓冲不足".into()));
+            }
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for px in raw[..need].chunks_exact(2) {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            if raw.len() < pixel_count {
+                return Err(Cs2Error::Truncated("PNG 灰度像素缓冲不足".into()));
+            }
+            let mut out = Vec::with_capacity(pixel_count * 4);
+            for &g in &raw[..pixel_count] {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        other => {
+            return Err(Cs2Error::InvalidFormat(format!(
+                "不支持的 PNG 颜色类型: {other:?}"
+            )));
+        }
+    };
+    Ok((w, h, rgba))
+}
+
+/// 检查 VFS（如第二部 `Grisaia2_cn.cpk`）中是否存在指定资产与 Entry 的汉化 PNG 像素覆写。
+pub fn resolve_evb_png_override_rgba(
+    vfs: &Cs2Vfs,
+    asset_stem: &str,
+    entry_id: u32,
+    frame_idx: usize,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let png_path = evb_png_override_path(asset_stem, entry_id, frame_idx);
+    let png_bytes = vfs.read_bytes(&png_path).ok()?;
+    decode_png_rgba8(&png_bytes).ok()
+}
+
 /// 从 VFS 解码任意 `.hg3` 文件中指定 `entry_id` 的图像帧（`entry_id < 0` 时取首个 Entry）。
 ///
-/// 路径查找顺序：优先查根路径 `<name>.hg3`（命中 `UPDATE01.INT` 汉化 UI 覆写），其次查 `image/<name>.hg3`。
+/// 路径查找顺序：优先查根路径 `<name>.hg3`（命中 `UPDATE01.INT` 汉化 UI 覆写），其次查 `image/<name>.hg3`；
+/// 若 VFS 中存在对应 EVB `_pic/<asset>/<asset>_<eid>_000.png` 汉化贴图，则优先替换 RGBA 像素，
+/// 并 **100% 原样保留原 `.hg3` 的 `stdinfo` 几何偏移与画布尺寸**。
 pub fn decode_hg3_entry_rgba(
     vfs: &Cs2Vfs,
     asset_name: &str,
     entry_id: i32,
 ) -> Result<UiEntryRgba> {
     let lower = asset_name.trim().to_ascii_lowercase();
+    let stem = extract_asset_stem(&lower);
     let base = if lower.ends_with(".hg3") {
         lower
     } else {
@@ -1592,6 +1766,37 @@ pub fn decode_hg3_entry_rgba(
         .iter()
         .find_map(|p| vfs.read_bytes(p).ok())
         .ok_or_else(|| Cs2Error::NotFound(format!("找不到 HG-3 UI 资产: {asset_name}")))?;
+
+    // 优先极速扫描元数据，若命中 EVB 汉化 PNG 覆写则仅替换 RGBA 像素、100% 保留原 .hg3 stdinfo
+    let meta_opts = Hg3DecodeOptions {
+        decode_pixels: false,
+        downsample_oversized: false,
+    };
+    if let Ok(meta_img) = Hg3Image::decode_with_options(&bytes, meta_opts) {
+        let meta_entry = if entry_id < 0 {
+            meta_img.entries.into_iter().next()
+        } else {
+            let want = entry_id as u32;
+            meta_img.entries.into_iter().find(|e| e.entry_id == want)
+        };
+        if let Some(entry) = meta_entry {
+            if let Some((pw, ph, rgba)) =
+                resolve_evb_png_override_rgba(vfs, &stem, entry.entry_id, 0)
+            {
+                let st = entry.stdinfo;
+                return Ok(UiEntryRgba {
+                    entry_id: entry.entry_id,
+                    width: pw,
+                    height: ph,
+                    offset_x: st.offset_x,
+                    offset_y: st.offset_y,
+                    canvas_w: st.canvas_width,
+                    canvas_h: st.canvas_height,
+                    rgba,
+                });
+            }
+        }
+    }
 
     let img = Hg3Image::decode(&bytes)?;
     let entry = if entry_id < 0 {

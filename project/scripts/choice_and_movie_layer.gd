@@ -13,6 +13,20 @@ signal eyecatch_completed(kind: String, skipped: bool)
 
 const FONT_PATH := "res://assets/fonts/WenQuanYiMicroHei-CN.ttf"
 const MAX_CHOICE_BUTTONS := 8
+const DAVE_OPTION_COUNT := 6
+const DAVE_BG_ENTRIES := [0, 1, 2, 4, 5, 6]
+const DAVE_CHAR_ENTRY := 501
+const DAVE_TITLE_ENTRY_BASE := 300
+const DAVE_TELOP_ENTRY_BASE := 400
+const DAVE_TELOP_COUNT := 10
+const DAVE_FALLBACK_TITLES := [
+	"频道 01：天使们的蜜月",
+	"频道 02：春寺由梨亚的诱惑",
+	"频道 03：千鹤路线 A",
+	"频道 04：千鹤路线 B",
+	"频道 05：上司的秘书",
+	"频道 06：另外一个高明的方法",
+]
 const SKIP_DEBOUNCE_MS := 300
 
 var _runtime: Node = null
@@ -27,6 +41,23 @@ var _active_choice_seq: int = -1
 var _choice_submitting: bool = false
 var _choice_tex_normal: Texture2D = null
 var _choice_tex_hover: Texture2D = null
+
+# 第二部戴夫频道图形选择层（拦截 choice_fes == "dave_select"，全静态预建 0 add_child）
+var _dave_blocker: Control = null
+var _dave_stage: Control = null
+var _dave_bg_layers: Array[TextureRect] = []
+var _dave_title_rect: TextureRect = null # 300..305 EVB 汉化紫框频道标题（默认第 0 项，悬停切换）
+var _dave_title_metas: Array[Dictionary] = [] # [{tex, pos, size}]
+var _dave_active_title_idx: int = 0
+var _dave_telop_rect: TextureRect = null # 400..409 EVB 汉化顶部字幕条
+var _dave_telop_idx: int = 0
+var _dave_char_rect: TextureRect = null # 501 戴夫立绘（原版 PRI 50751，位于按钮之上，MOUSE_FILTER_IGNORE）
+var _dave_opt_slots: Array[Dictionary] = [] # 6 频道卡片 + $716 bit 0..5 通关勾标
+var _dave_switch_slots: Array[Dictionary] = [] # 2 个 $1001 切换按钮（0=dav02 / 1=dav01）
+var _dave_status_lbl: Label = null
+var _dave_active: bool = false
+var _dave_var_1001: int = 0
+var _dave_var_716: int = 0
 
 # 影片播放层
 var _movie_overlay: ColorRect = null
@@ -75,6 +106,7 @@ func _ready() -> void:
 	layer = 20
 	_font = load(FONT_PATH)
 	_build_choice_ui()
+	_build_dave_select_ui()
 	_build_eyecatch_ui()
 	_build_movie_ui()
 
@@ -148,6 +180,221 @@ func _apply_choice_btn_fallback_style(btn: Button) -> void:
 	btn.add_theme_stylebox_override("normal", n)
 	btn.add_theme_stylebox_override("hover", h)
 	btn.add_theme_stylebox_override("pressed", p)
+
+
+func _build_dave_select_ui() -> void:
+	_dave_blocker = Control.new()
+	_dave_blocker.name = "DaveSelectBlocker"
+	_dave_blocker.mouse_filter = Control.MOUSE_FILTER_STOP
+	_dave_blocker.visible = false
+	_dave_blocker.gui_input.connect(func(ev: InputEvent) -> void:
+		if ev is InputEventMouseButton or ev is InputEventScreenTouch:
+			get_viewport().set_input_as_handled()
+	)
+	add_child(_dave_blocker)
+	_dave_blocker.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+	var dim := ColorRect.new()
+	dim.name = "DaveDim"
+	dim.color = Color(0.04, 0.05, 0.09, 0.92)
+	dim.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_dave_blocker.add_child(dim)
+	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+	_dave_stage = Control.new()
+	_dave_stage.name = "DaveSelectStage"
+	_dave_stage.position = Vector2.ZERO
+	_dave_stage.size = Vector2(1024.0, 576.0)
+	_dave_stage.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_dave_blocker.add_child(_dave_stage)
+
+	# 1. 6 层底图（dave_select.hg3: 0, 1, 2, 4, 5, 6；501 戴夫立绘按原版 PRI 50751 置于所有选项按钮之后）
+	for i in range(DAVE_BG_ENTRIES.size()):
+		var bg := _make_ec_rect("DaveBg_%d" % i)
+		_dave_stage.add_child(bg)
+		_dave_bg_layers.append(bg)
+
+	# 1.5 EVB 已汉化紫框频道标题（entry 300..305，落在 entry 4 紫色横幅内，默认显示第 0 项，悬停切换）
+	_dave_title_rect = _make_ec_rect("DaveTitleTex")
+	_dave_stage.add_child(_dave_title_rect)
+	_dave_title_metas.clear()
+	for i in range(DAVE_OPTION_COUNT):
+		_dave_title_metas.append({"tex": null, "pos": Vector2.ZERO, "size": Vector2.ZERO})
+
+	# 2. 6 个戴夫频道图形按钮 + $716 通关勾标（200..205 / 210..215 / 220..225）
+	for i in range(DAVE_OPTION_COUNT):
+		var col := i % 3
+		var row := int(i / 3)
+		var btn := TextureButton.new()
+		btn.name = "DaveOptionBtn_%d" % i
+		btn.position = Vector2(56.0 + float(col) * 310.0, 118.0 + float(row) * 168.0)
+		btn.size = Vector2(292.0, 148.0)
+		btn.ignore_texture_size = true
+		btn.clip_contents = false
+		btn.mouse_filter = Control.MOUSE_FILTER_STOP
+		btn.focus_mode = Control.FOCUS_NONE
+
+		var vis := TextureRect.new()
+		vis.name = "VisualTex"
+		vis.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		vis.stretch_mode = TextureRect.STRETCH_SCALE
+		vis.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		vis.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		btn.add_child(vis)
+
+		var fp := Panel.new()
+		fp.name = "FallbackPanel"
+		fp.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		fp.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		var fsb := StyleBoxFlat.new()
+		fsb.bg_color = Color(0.11, 0.15, 0.24, 0.90)
+		fsb.border_color = Color(0.75, 0.84, 0.98, 0.72)
+		fsb.set_border_width_all(1)
+		fsb.set_corner_radius_all(6)
+		fp.add_theme_stylebox_override("panel", fsb)
+		btn.add_child(fp)
+
+		var flbl := Label.new()
+		flbl.name = "FallbackLabel"
+		flbl.text = DAVE_FALLBACK_TITLES[i]
+		flbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		flbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		flbl.autowrap_mode = TextServer.AUTOWRAP_ARBITRARY
+		flbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		flbl.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		if _font != null:
+			flbl.add_theme_font_override("font", _font)
+		flbl.add_theme_font_size_override("font_size", 16)
+		flbl.add_theme_color_override("font_color", Color(0.98, 0.98, 1.0, 1.0))
+		btn.add_child(flbl)
+
+		btn.mouse_entered.connect(_on_dave_opt_hover.bind(i, true))
+		btn.mouse_exited.connect(_on_dave_opt_hover.bind(i, false))
+		btn.gui_input.connect(_on_dave_opt_gui_input.bind(i))
+		_dave_stage.add_child(btn)
+
+		# 通关勾标独立挂在 stage 上，严格按 dave_select.hg3 220..225 原盘绝对坐标叠加
+		var clear_icon := _make_ec_rect("DaveClearIcon_%d" % i)
+		_dave_stage.add_child(clear_icon)
+
+		var clear_fallback := Label.new()
+		clear_fallback.name = "DaveClearBadge_%d" % i
+		clear_fallback.text = "✓ 已通关"
+		clear_fallback.position = Vector2(btn.size.x - 76.0, 6.0)
+		clear_fallback.size = Vector2(70.0, 22.0)
+		clear_fallback.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		clear_fallback.visible = false
+		clear_fallback.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		if _font != null:
+			clear_fallback.add_theme_font_override("font", _font)
+		clear_fallback.add_theme_font_size_override("font_size", 12)
+		clear_fallback.add_theme_color_override("font_color", Color(0.55, 1.0, 0.65, 1.0))
+		clear_fallback.add_theme_color_override("font_outline_color", Color(0.03, 0.08, 0.05, 0.95))
+		clear_fallback.add_theme_constant_override("outline_size", 3)
+		btn.add_child(clear_fallback)
+
+		_dave_opt_slots.append({
+			"idx": i,
+			"btn": btn,
+			"visual": vis,
+			"fallback_panel": fp,
+			"fallback_label": flbl,
+			"clear_icon": clear_icon,
+			"clear_fallback": clear_fallback,
+			"tex_n": null,
+			"tex_h": null,
+			"has_tex": false,
+			"has_clear_tex": false,
+			"hovered": false,
+			"cleared": false,
+		})
+
+	# 3. 2 个 $1001 戴夫双语音/开场模式开关按钮（100/110 -> $1001=0, 101/111 -> $1001=1）
+	var sw_labels := ["戴夫语音 A ($1001=0)", "戴夫语音 B ($1001=1)"]
+	for sidx in range(2):
+		var sbtn := TextureButton.new()
+		sbtn.name = "DaveSwitchBtn_%d" % sidx
+		sbtn.position = Vector2(280.0 + float(sidx) * 240.0, 496.0)
+		sbtn.size = Vector2(220.0, 42.0)
+		sbtn.ignore_texture_size = true
+		sbtn.clip_contents = false
+		sbtn.mouse_filter = Control.MOUSE_FILTER_STOP
+		sbtn.focus_mode = Control.FOCUS_NONE
+
+		var svis := TextureRect.new()
+		svis.name = "VisualTex"
+		svis.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		svis.stretch_mode = TextureRect.STRETCH_SCALE
+		svis.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		svis.set_anchors_preset(Control.PRESET_TOP_LEFT)
+		svis.position = Vector2.ZERO
+		svis.size = Vector2(24.0, 11.0)
+		sbtn.add_child(svis)
+
+		var sfp := Panel.new()
+		sfp.name = "FallbackPanel"
+		sfp.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		sfp.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		var ssb := StyleBoxFlat.new()
+		ssb.bg_color = Color(0.12, 0.16, 0.26, 0.90)
+		ssb.border_color = Color(0.70, 0.80, 0.96, 0.72)
+		ssb.set_border_width_all(1)
+		ssb.set_corner_radius_all(5)
+		sfp.add_theme_stylebox_override("panel", ssb)
+		sbtn.add_child(sfp)
+
+		var slbl := Label.new()
+		slbl.name = "FallbackLabel"
+		slbl.text = sw_labels[sidx]
+		slbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		slbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		slbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		slbl.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		if _font != null:
+			slbl.add_theme_font_override("font", _font)
+		slbl.add_theme_font_size_override("font_size", 14)
+		slbl.add_theme_color_override("font_color", Color(0.98, 0.98, 1.0, 1.0))
+		sbtn.add_child(slbl)
+
+		sbtn.gui_input.connect(_on_dave_switch_gui_input.bind(sidx))
+		_dave_stage.add_child(sbtn)
+
+		_dave_switch_slots.append({
+			"val": sidx,
+			"entry_off": 100 + sidx,
+			"entry_on": 110 + sidx,
+			"btn": sbtn,
+			"visual": svis,
+			"fallback_panel": sfp,
+			"fallback_label": slbl,
+			"tex_off": null,
+			"tex_on": null,
+			"has_tex": false,
+		})
+
+	# 4. EVB 已汉化顶部字幕条（entry 400..409，原版 PRI 50750）
+	_dave_telop_rect = _make_ec_rect("DaveTelopTex")
+	_dave_stage.add_child(_dave_telop_rect)
+
+	# 5. 戴夫立绘（entry 501，原版最高 PRI 50751，放在所有选项按钮之后并忽略鼠标，彻底消除右下卡片反盖右臂）
+	_dave_char_rect = _make_ec_rect("DaveCharOverlay501")
+	_dave_char_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_dave_stage.add_child(_dave_char_rect)
+
+	# 6. 底部轻量状态条（避开顶部 400..409 字幕条与右侧戴夫立绘，紧靠 ON/OFF 开关右侧展示）
+	_dave_status_lbl = Label.new()
+	_dave_status_lbl.name = "DaveStatusLabel"
+	_dave_status_lbl.position = Vector2(252.0, 524.0)
+	_dave_status_lbl.size = Vector2(452.0, 24.0)
+	_dave_status_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	_dave_status_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	if _font != null:
+		_dave_status_lbl.add_theme_font_override("font", _font)
+	_dave_status_lbl.add_theme_font_size_override("font_size", 13)
+	_dave_status_lbl.add_theme_color_override("font_color", Color(1.0, 0.94, 0.72, 0.95))
+	_dave_status_lbl.add_theme_color_override("font_outline_color", Color(0.03, 0.04, 0.08, 0.95))
+	_dave_status_lbl.add_theme_constant_override("outline_size", 3)
+	_dave_stage.add_child(_dave_status_lbl)
 
 
 func _make_ec_rect(node_name: String) -> TextureRect:
@@ -310,9 +557,17 @@ func _load_vfs_choice_textures() -> void:
 			btn.add_theme_stylebox_override("pressed", sh)
 
 
-func show_choices(choice_seq: int, options: Array) -> void:
+func show_choices(choice_seq: int, options: Array, choice_fes: String = "") -> void:
 	_active_choice_seq = choice_seq
 	_choice_submitting = false
+	if choice_fes.strip_edges().to_lower() == "dave_select":
+		_choice_blocker.visible = false
+		for btn in _choice_buttons:
+			btn.visible = false
+		_show_dave_select_modal()
+		return
+
+	_hide_dave_select_modal()
 	for i in range(MAX_CHOICE_BUTTONS):
 		var btn := _choice_buttons[i]
 		if i < options.size() and options[i] is Dictionary:
@@ -330,10 +585,350 @@ func hide_choices() -> void:
 	_choice_submitting = false
 	for btn in _choice_buttons:
 		btn.visible = false
+	_hide_dave_select_modal()
 
 
 func is_choice_visible() -> bool:
-	return _choice_blocker != null and _choice_blocker.visible
+	return (_choice_blocker != null and _choice_blocker.visible) or is_dave_select_visible()
+
+
+func is_dave_select_visible() -> bool:
+	return _dave_active and _dave_blocker != null and _dave_blocker.visible
+
+
+func _show_dave_select_modal() -> void:
+	_release_dave_textures()
+	var vp_sz := get_viewport().get_visible_rect().size if get_viewport() != null else Vector2(1024.0, 576.0)
+	if vp_sz.x > 0.0 and vp_sz.y > 0.0 and _dave_stage != null:
+		_dave_stage.scale = Vector2(vp_sz.x / 1024.0, vp_sz.y / 576.0)
+
+	var has_ui_loader := _runtime != null and _runtime.has_method("load_ui_hg3_entry")
+	if has_ui_loader:
+		# 1. 加载 6 层背景（0, 1, 2, 4, 5, 6）
+		for i in range(DAVE_BG_ENTRIES.size()):
+			var res: Dictionary = _runtime.call("load_ui_hg3_entry", "dave_select", DAVE_BG_ENTRIES[i])
+			var bg := _dave_bg_layers[i]
+			if bool(res.get("ok", false)) and res.get("texture", null) != null:
+				var tex: Texture2D = res.get("texture", null)
+				bg.texture = tex
+				bg.position = Vector2(float(res.get("offset_x", 0)), float(res.get("offset_y", 0)))
+				bg.size = Vector2(float(res.get("width", tex.get_width())), float(res.get("height", tex.get_height())))
+				bg.visible = true
+			else:
+				bg.texture = null
+				bg.visible = false
+
+		# 1.5 加载 6 条 EVB 汉化紫框频道标题（entry 300..305），默认展示第 0 项
+		for i in range(DAVE_OPTION_COUNT):
+			var rt: Dictionary = _runtime.call("load_ui_hg3_entry", "dave_select", DAVE_TITLE_ENTRY_BASE + i)
+			if bool(rt.get("ok", false)) and rt.get("texture", null) != null:
+				var ttex: Texture2D = rt.get("texture", null)
+				_dave_title_metas[i] = {
+					"tex": ttex,
+					"pos": Vector2(float(rt.get("offset_x", 30)), float(rt.get("offset_y", 131))),
+					"size": Vector2(float(rt.get("width", ttex.get_width())), float(rt.get("height", ttex.get_height()))),
+				}
+			else:
+				_dave_title_metas[i] = {"tex": null, "pos": Vector2.ZERO, "size": Vector2.ZERO}
+		_apply_dave_title_index(0)
+
+		# 2. 加载 6 个选项贴图（200..205 normal / 210..215 hover）与通关勾标（220..225）
+		for i in range(DAVE_OPTION_COUNT):
+			var slot: Dictionary = _dave_opt_slots[i]
+			slot["hovered"] = false
+			var rn: Dictionary = _runtime.call("load_ui_hg3_entry", "dave_select", 200 + i)
+			var rh: Dictionary = _runtime.call("load_ui_hg3_entry", "dave_select", 210 + i)
+			var rc: Dictionary = _runtime.call("load_ui_hg3_entry", "dave_select", 220 + i)
+			var tn: Texture2D = rn.get("texture", null) if bool(rn.get("ok", false)) else null
+			var th: Texture2D = rh.get("texture", null) if bool(rh.get("ok", false)) else null
+			var tc: Texture2D = rc.get("texture", null) if bool(rc.get("ok", false)) else null
+			slot["tex_n"] = tn
+			slot["tex_h"] = th if th != null else tn
+			slot["has_tex"] = (tn != null)
+			if tn != null:
+				var btn: TextureButton = slot["btn"]
+				btn.position = Vector2(float(rn.get("offset_x", btn.position.x)), float(rn.get("offset_y", btn.position.y)))
+				btn.size = Vector2(maxf(float(rn.get("width", tn.get_width())), 48.0), maxf(float(rn.get("height", tn.get_height())), 36.0))
+				(slot["fallback_panel"] as Control).visible = false
+				(slot["fallback_label"] as Control).visible = false
+			else:
+				(slot["fallback_panel"] as Control).visible = true
+				(slot["fallback_label"] as Control).visible = true
+
+			var cicon: TextureRect = slot["clear_icon"]
+			if tc != null:
+				cicon.texture = tc
+				cicon.position = Vector2(float(rc.get("offset_x", 0)), float(rc.get("offset_y", 0)))
+				cicon.size = Vector2(float(rc.get("width", tc.get_width())), float(rc.get("height", tc.get_height())))
+				slot["has_clear_tex"] = true
+			else:
+				cicon.texture = null
+				slot["has_clear_tex"] = false
+
+		# 3. 加载 2 个 $1001 切换按钮（100/110 ON=18x11@(175,531)，101/111 OFF=24x11@(208,531)）
+		#    VisualTex 严格保持原始像素尺寸与原盘绝对坐标，不拉伸；按钮点击热区适度外扩且在 '/' 两侧严格分离
+		for sidx in range(_dave_switch_slots.size()):
+			var sw: Dictionary = _dave_switch_slots[sidx]
+			var roff: Dictionary = _runtime.call("load_ui_hg3_entry", "dave_select", int(sw["entry_off"]))
+			var ron: Dictionary = _runtime.call("load_ui_hg3_entry", "dave_select", int(sw["entry_on"]))
+			var toff: Texture2D = roff.get("texture", null) if bool(roff.get("ok", false)) else null
+			var ton: Texture2D = ron.get("texture", null) if bool(ron.get("ok", false)) else null
+			sw["tex_off"] = toff
+			sw["tex_on"] = ton if ton != null else toff
+			sw["has_tex"] = (toff != null)
+			if toff != null:
+				var sbtn: TextureButton = sw["btn"]
+				var svis: TextureRect = sw["visual"]
+				var orig_x := float(roff.get("offset_x", sbtn.position.x))
+				var orig_y := float(roff.get("offset_y", sbtn.position.y))
+				var orig_w := float(roff.get("width", toff.get_width()))
+				var orig_h := float(roff.get("height", toff.get_height()))
+				var pad_l := 6.0 if sidx == 0 else 4.0
+				var pad_r := 4.0 if sidx == 0 else 6.0
+				var pad_y := 9.0
+				sbtn.position = Vector2(orig_x - pad_l, orig_y - pad_y)
+				sbtn.size = Vector2(orig_w + pad_l + pad_r, orig_h + pad_y * 2.0)
+				svis.position = Vector2(pad_l, pad_y)
+				svis.size = Vector2(orig_w, orig_h)
+				(sw["fallback_panel"] as Control).visible = false
+				(sw["fallback_label"] as Control).visible = false
+			else:
+				(sw["fallback_panel"] as Control).visible = true
+				(sw["fallback_label"] as Control).visible = true
+
+		# 4. 加载 EVB 已汉化顶部字幕条（entry 400..409，顺序轮换确保每次展示清晰中文字幕）
+		if _dave_telop_rect != null:
+			var rtel: Dictionary = _runtime.call("load_ui_hg3_entry", "dave_select", DAVE_TELOP_ENTRY_BASE + (_dave_telop_idx % DAVE_TELOP_COUNT))
+			_dave_telop_idx = (_dave_telop_idx + 1) % DAVE_TELOP_COUNT
+			if bool(rtel.get("ok", false)) and rtel.get("texture", null) != null:
+				var tel_tex: Texture2D = rtel.get("texture", null)
+				_dave_telop_rect.texture = tel_tex
+				_dave_telop_rect.position = Vector2(float(rtel.get("offset_x", 3)), float(rtel.get("offset_y", 13)))
+				_dave_telop_rect.size = Vector2(float(rtel.get("width", tel_tex.get_width())), float(rtel.get("height", tel_tex.get_height())))
+				_dave_telop_rect.visible = true
+			else:
+				_dave_telop_rect.texture = null
+				_dave_telop_rect.visible = false
+
+		# 5. 加载戴夫立绘（entry 501，位于所有按钮之上，MOUSE_FILTER_IGNORE）
+		if _dave_char_rect != null:
+			var rch: Dictionary = _runtime.call("load_ui_hg3_entry", "dave_select", DAVE_CHAR_ENTRY)
+			if bool(rch.get("ok", false)) and rch.get("texture", null) != null:
+				var ctex: Texture2D = rch.get("texture", null)
+				_dave_char_rect.texture = ctex
+				_dave_char_rect.position = Vector2(float(rch.get("offset_x", 716)), float(rch.get("offset_y", 66)))
+				_dave_char_rect.size = Vector2(float(rch.get("width", ctex.get_width())), float(rch.get("height", ctex.get_height())))
+				_dave_char_rect.visible = true
+			else:
+				_dave_char_rect.texture = null
+				_dave_char_rect.visible = false
+
+	_refresh_dave_vars_and_visuals()
+	_dave_active = true
+	_dave_blocker.visible = true
+
+
+func _hide_dave_select_modal() -> void:
+	_dave_active = false
+	if _dave_blocker != null:
+		_dave_blocker.visible = false
+	_release_dave_textures()
+
+
+func _release_dave_textures() -> void:
+	for bg in _dave_bg_layers:
+		bg.texture = null
+		bg.visible = false
+	if _dave_title_rect != null:
+		_dave_title_rect.texture = null
+		_dave_title_rect.visible = false
+	for i in range(_dave_title_metas.size()):
+		_dave_title_metas[i]["tex"] = null
+	if _dave_telop_rect != null:
+		_dave_telop_rect.texture = null
+		_dave_telop_rect.visible = false
+	if _dave_char_rect != null:
+		_dave_char_rect.texture = null
+		_dave_char_rect.visible = false
+	for slot in _dave_opt_slots:
+		(slot["visual"] as TextureRect).texture = null
+		(slot["clear_icon"] as TextureRect).texture = null
+		(slot["clear_icon"] as TextureRect).visible = false
+		slot["tex_n"] = null
+		slot["tex_h"] = null
+		slot["has_tex"] = false
+		slot["has_clear_tex"] = false
+	for sw in _dave_switch_slots:
+		(sw["visual"] as TextureRect).texture = null
+		sw["tex_off"] = null
+		sw["tex_on"] = null
+		sw["has_tex"] = false
+
+
+func _refresh_dave_vars_and_visuals() -> void:
+	if _runtime != null and _runtime.has_method("get_global_var"):
+		_dave_var_716 = int(_runtime.call("get_global_var", 716))
+		_dave_var_1001 = 1 if int(_runtime.call("get_global_var", 1001)) != 0 else 0
+	else:
+		_dave_var_716 = 0
+		_dave_var_1001 = 0
+
+	var cleared_cnt := 0
+	for i in range(_dave_opt_slots.size()):
+		var slot: Dictionary = _dave_opt_slots[i]
+		var cleared := (_dave_var_716 & (1 << i)) != 0
+		slot["cleared"] = cleared
+		if cleared:
+			cleared_cnt += 1
+		var cicon: TextureRect = slot["clear_icon"]
+		var cfb: Label = slot["clear_fallback"]
+		if bool(slot["has_clear_tex"]):
+			cicon.visible = cleared
+			cfb.visible = false
+		else:
+			cicon.visible = false
+			cfb.visible = cleared
+		_refresh_dave_opt_visual(i)
+
+	# 实盘 dave_select.fes：$1001==0 -> btn_switch[0] 亮(110) / btn_switch[1] 暗(101)；$1001==1 相反
+	for sw in _dave_switch_slots:
+		var is_active := (int(sw["val"]) == _dave_var_1001)
+		var vis: TextureRect = sw["visual"]
+		if bool(sw["has_tex"]):
+			vis.texture = sw["tex_on"] if is_active else sw["tex_off"]
+			vis.visible = true
+		else:
+			vis.texture = null
+			vis.visible = false
+			var fp: Panel = sw["fallback_panel"]
+			fp.modulate = Color(1.18, 1.12, 0.82, 1.0) if is_active else Color(0.75, 0.78, 0.85, 0.90)
+
+	if _dave_status_lbl != null:
+		var mode_name := "dav01 ($1001=1)" if _dave_var_1001 == 1 else "dav02 ($1001=0)"
+		_dave_status_lbl.text = "戴夫频道通关：%d / 6  |  当前语音模式：%s" % [cleared_cnt, mode_name]
+
+
+func _apply_dave_title_index(idx: int) -> void:
+	if _dave_title_rect == null or idx < 0 or idx >= _dave_title_metas.size():
+		return
+	_dave_active_title_idx = idx
+	var m: Dictionary = _dave_title_metas[idx]
+	var tex: Texture2D = m.get("tex", null)
+	if tex != null:
+		_dave_title_rect.texture = tex
+		_dave_title_rect.position = m.get("pos", Vector2(30.0, 131.0))
+		_dave_title_rect.size = m.get("size", Vector2(float(tex.get_width()), float(tex.get_height())))
+		_dave_title_rect.visible = true
+	else:
+		_dave_title_rect.texture = null
+		_dave_title_rect.visible = false
+
+
+func _on_dave_opt_hover(idx: int, hovered: bool) -> void:
+	if idx < 0 or idx >= _dave_opt_slots.size():
+		return
+	_dave_opt_slots[idx]["hovered"] = hovered
+	_refresh_dave_opt_visual(idx)
+	if hovered:
+		_apply_dave_title_index(idx)
+
+
+func _refresh_dave_opt_visual(idx: int) -> void:
+	var slot: Dictionary = _dave_opt_slots[idx]
+	var vis: TextureRect = slot["visual"]
+	if bool(slot["has_tex"]):
+		vis.texture = slot["tex_h"] if bool(slot["hovered"]) else slot["tex_n"]
+		vis.visible = true
+	else:
+		vis.texture = null
+		vis.visible = false
+
+
+func _on_dave_opt_gui_input(event: InputEvent, idx: int) -> void:
+	var clicked := false
+	if event is InputEventMouseButton:
+		var mb: InputEventMouseButton = event
+		if mb.device == InputEvent.DEVICE_ID_EMULATION:
+			get_viewport().set_input_as_handled()
+			return
+		if mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed:
+			clicked = true
+	elif event is InputEventScreenTouch:
+		if (event as InputEventScreenTouch).pressed:
+			clicked = true
+	if clicked:
+		get_viewport().set_input_as_handled()
+		if not _choice_submitting and _active_choice_seq >= 0:
+			_choice_submitting = true
+			var seq := _active_choice_seq
+			hide_choices()
+			choice_selected.emit(seq, idx)
+
+
+func _on_dave_switch_gui_input(event: InputEvent, target_val: int) -> void:
+	var clicked := false
+	if event is InputEventMouseButton:
+		var mb: InputEventMouseButton = event
+		if mb.device == InputEvent.DEVICE_ID_EMULATION:
+			get_viewport().set_input_as_handled()
+			return
+		if mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed:
+			clicked = true
+	elif event is InputEventScreenTouch:
+		if (event as InputEventScreenTouch).pressed:
+			clicked = true
+	if clicked:
+		get_viewport().set_input_as_handled()
+		if _runtime != null and _runtime.has_method("set_global_var"):
+			_runtime.call("set_global_var", 1001, 1 if target_val != 0 else 0)
+		_refresh_dave_vars_and_visuals()
+
+
+func get_dave_option_global_rect(idx: int) -> Rect2:
+	if not is_dave_select_visible() or idx < 0 or idx >= _dave_opt_slots.size():
+		return Rect2()
+	return (_dave_opt_slots[idx]["btn"] as Control).get_global_rect()
+
+
+func get_dave_switch_global_rect(sidx: int) -> Rect2:
+	if not is_dave_select_visible() or sidx < 0 or sidx >= _dave_switch_slots.size():
+		return Rect2()
+	return (_dave_switch_slots[sidx]["btn"] as Control).get_global_rect()
+
+
+func get_dave_debug_state() -> Dictionary:
+	var tex_cnt := 0
+	var cleared_mask := 0
+	for i in range(_dave_opt_slots.size()):
+		if bool(_dave_opt_slots[i]["has_tex"]):
+			tex_cnt += 1
+		if bool(_dave_opt_slots[i]["cleared"]):
+			cleared_mask |= (1 << i)
+	var title_loaded := 0
+	for m in _dave_title_metas:
+		if m.get("tex", null) != null:
+			title_loaded += 1
+	var char_z_ok := false
+	if _dave_char_rect != null and _dave_opt_slots.size() >= DAVE_OPTION_COUNT:
+		var last_opt_btn: Control = _dave_opt_slots[DAVE_OPTION_COUNT - 1]["btn"]
+		char_z_ok = _dave_char_rect.get_index() > last_opt_btn.get_index() and _dave_char_rect.mouse_filter == Control.MOUSE_FILTER_IGNORE
+	var sw0_sz: Vector2 = (_dave_switch_slots[0]["visual"] as Control).size if _dave_switch_slots.size() > 0 else Vector2.ZERO
+	var sw1_sz: Vector2 = (_dave_switch_slots[1]["visual"] as Control).size if _dave_switch_slots.size() > 1 else Vector2.ZERO
+	return {
+		"visible": is_dave_select_visible(),
+		"textured_options": tex_cnt,
+		"var_716": _dave_var_716,
+		"cleared_mask": cleared_mask,
+		"var_1001": _dave_var_1001,
+		"title_loaded_count": title_loaded,
+		"active_title_idx": _dave_active_title_idx,
+		"title_visible": _dave_title_rect != null and _dave_title_rect.visible,
+		"telop_visible": _dave_telop_rect != null and _dave_telop_rect.visible,
+		"char_501_visible": _dave_char_rect != null and _dave_char_rect.visible,
+		"char_501_z_after_opts": char_z_ok,
+		"sw0_visual_size": sw0_sz,
+		"sw1_visual_size": sw1_sz,
+	}
 
 
 func _on_choice_btn_gui_input(event: InputEvent, idx: int) -> void:
@@ -499,6 +1094,7 @@ func get_movie_debug_state() -> Dictionary:
 
 
 func _exit_tree() -> void:
+	_release_dave_textures()
 	stop_eyecatch_immediately(false)
 	stop_movie_immediately(false)
 

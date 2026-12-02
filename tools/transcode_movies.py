@@ -35,7 +35,7 @@ GAME_DEFAULTS: dict[str, dict[str, Any]] = {
         "height": 576,
     },
     "grisaia2": {
-        "movie_int": Path(r"U:\anti\yz\raw_games\灰色的迷宫\movie.int"),
+        "movie_int": Path(r"U:\anti\yz\raw_games\灰色的迷宫\灰色的迷宫\movie.int"),
         "out_dir": Path(r"U:\anti\yz\temp\grisaia_byoa\grisaia2\movie"),
         "width": 1024,
         "height": 576,

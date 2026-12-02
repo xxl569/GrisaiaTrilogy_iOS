@@ -23,7 +23,7 @@ use crate::expr::{
     parse_var_assignment, split_if_statement, AssignOp,
 };
 use crate::kif::normalize_vfs_path;
-use crate::profile::GameProfile;
+use crate::profile::{GameId, GameProfile};
 use crate::richtext::{expand_str_vars, parse_cs2_richtext, RichText, TextSpan};
 use crate::save::{
     now_unix_secs, CallFrame, ChoiceOption, GlobalState, SaveSlotData, SAVE_SCHEMA_VERSION,
@@ -33,7 +33,7 @@ use crate::stage::{
     DoubleBufferedStage, LayerGroup, LayerKey, LayerSlotState, SlotMotionKind, SlotMotionSpec,
     StageCommitDelta, StageSnapshot, TransitionSpec,
 };
-use crate::text_fix::{ControlCodeCheckMode, TextFixOverlay};
+use crate::text_fix::{apply_builtin_script_fix, ControlCodeCheckMode, TextFixOverlay};
 use crate::vfs::Cs2Vfs;
 
 /// 回退快照 Ring Buffer 默认容量（规范要求 50~100 步，取 80 步）。
@@ -179,6 +179,8 @@ pub struct VmTickDelta {
     pub richtext: RichText,
     /// 当前是否处于全屏小说模式。
     pub novel_mode: bool,
+    /// 当前窗口视图模式（`"meswnd"` / `"meswnd02"` / `"meswnd_h"` / `"novel"`，供 HUD 隐藏 `click.hg3` 等）。
+    pub window_mode: String,
     /// 对话框是否可见。
     pub frame_visible: bool,
     /// 当前句子是否已读（查询 `GlobalState`）。
@@ -265,14 +267,14 @@ impl CatSceneVm {
         text_fix: Option<Arc<TextFixOverlay>>,
         global_state: GlobalState,
     ) -> Self {
-        // 加载 nametable.csv 构建 8+ 路角色语音路由
+        // 按 Profile 隔离加载 nametable.csv 构建角色语音路由器（防止跨作品前缀污染与 `oth` 污染）
         let voice_router = vfs
             .read_resolved("config/nametable.csv")
             .map(|r| {
                 let entries = parse_nametable_csv(&r.bytes, r.encoding, vfs.uif_table());
-                VoiceChannelRouter::from_nametable(&entries)
+                VoiceChannelRouter::from_profile_and_nametable(&profile, &entries)
             })
-            .unwrap_or_else(|_| VoiceChannelRouter::new());
+            .unwrap_or_else(|_| VoiceChannelRouter::for_profile(&profile));
 
         // 加载 vram.xml 并执行 Profile 720p 坐标系动态校准
         let vram_cfg = vfs
@@ -363,6 +365,51 @@ impl CatSceneVm {
     /// 返回已解析的 `cglist.dat`（供 Extra CG 鉴赏 165 组 / 568 差分直接读取）。
     pub fn cg_list(&self) -> Option<&CgList> {
         self.cg_list.as_ref()
+    }
+
+    /// 返回当前角色语音路由器只读引用。
+    pub fn voice_router(&self) -> &VoiceChannelRouter {
+        &self.voice_router
+    }
+
+    /// 返回当前 `view` 视图原始名（如 `"meswnd"` / `"meswnd02"` / `"meswnd_h"` / `"novel"`）。
+    pub fn active_view(&self) -> &str {
+        &self.active_view
+    }
+
+    /// 返回规范化当前窗口模式（全屏小说模式优先返回 `"novel"`，否则返回小写 `active_view`）。
+    pub fn window_mode(&self) -> String {
+        if self.novel_mode {
+            "novel".to_string()
+        } else if self.active_view.trim().is_empty() {
+            "meswnd".to_string()
+        } else {
+            self.active_view.trim().to_ascii_lowercase()
+        }
+    }
+
+    /// 判断当前是否处于 `meswnd02` 窗口模式（第二部该模式下须隐藏 `click.hg3` 翻页等待动画）。
+    #[inline]
+    pub fn is_meswnd02(&self) -> bool {
+        !self.novel_mode && self.active_view.eq_ignore_ascii_case("meswnd02")
+    }
+
+    /// 读取持久全局整型变量（未设置返回 `0`，供 UI 读取 `$1001`、`$710..718`、`$716`、`$525` 等）。
+    pub fn get_global_var(&self, var_index: usize) -> i32 {
+        self.global_state
+            .global_vars
+            .get(&var_index)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 安全写入持久全局整型变量（仅允许写入 `profile.global_var_ranges` 号段，如 `512..=1023`）。
+    pub fn set_global_var(&mut self, var_index: usize, value: i32) -> bool {
+        if !self.profile.is_global_var(var_index) {
+            return false;
+        }
+        self.global_state.global_vars.insert(var_index, value);
+        true
     }
 
     /// 返回当前会话模式（主线 vs `#900` 回想沙箱）。
@@ -583,12 +630,16 @@ impl CatSceneVm {
         self.run_until_yield()
     }
 
-    /// 进入 Extra `#900` 场景回想沙箱模式（阴影隔离全部全局号段、已读与 CG/BGM/影片解锁，绝不污染 `global_state`）。
+    /// 进入 Extra `#900` / `#540` 场景回想沙箱模式（阴影隔离全部全局号段、已读与 CG/BGM/影片解锁，绝不污染 `global_state`）。
     pub fn start_recollection(&mut self, script_name: &str, kaisou_id: i32) -> Result<VmTickDelta> {
         let kid = if kaisou_id <= 0 { 1 } else { kaisou_id };
         self.session_mode = SessionMode::Recollection { kaisou_id: kid };
         self.recollection_global_vars = self.global_state.global_vars.clone();
         self.recollection_global_vars.insert(900, kid);
+        // 第二部回想脚本（如 `yuj_h01`/`sac_001h`）使用 `#540` 判定 `end_of_kaisou 1`（`omake_scene`: `0..=39`，`omake_hscene`: `100..=107`）
+        if self.profile.game_id == GameId::Grisaia2 {
+            self.recollection_global_vars.insert(540, kaisou_id);
+        }
         self.reset_ephemeral_session_state();
         self.load_script_into_current(script_name, 0)?;
         self.run_until_yield()
@@ -966,6 +1017,7 @@ impl CatSceneVm {
             speaker: self.current_speaker.clone(),
             richtext: self.build_current_richtext(),
             novel_mode: self.novel_mode,
+            window_mode: self.window_mode(),
             frame_visible: self.frame_visible,
             is_current_read: self.is_current_dialogue_read(),
             auto_save_requested: false,
@@ -1056,6 +1108,7 @@ impl CatSceneVm {
             speaker: self.current_speaker.clone(),
             richtext: self.build_current_richtext(),
             novel_mode: self.novel_mode,
+            window_mode: self.window_mode(),
             frame_visible: self.frame_visible,
             is_current_read: self.is_current_dialogue_read(),
             auto_save_requested: false,
@@ -1111,7 +1164,7 @@ impl CatSceneVm {
                 .vfs
                 .read_resolved(&format!("scene/{key}"))
                 .or_else(|_| self.vfs.read_resolved(&key))?;
-            let parsed = CatScene::parse(
+            let mut parsed = CatScene::parse(
                 &key,
                 &resolved.bytes,
                 resolved.encoding,
@@ -1119,6 +1172,16 @@ impl CatSceneVm {
                 self.text_fix.as_deref(),
                 ControlCodeCheckMode::Strict,
             )?;
+            // 定向无损修复只读原盘单处已知残留（如第二部 `dave_select_00.cst` 场景标题）
+            for entry in &mut parsed.entries {
+                if entry.kind == CstEntryKind::Command {
+                    if let Some(fixed) =
+                        apply_builtin_script_fix(self.profile.game_id, &key, 0x30, &entry.text)
+                    {
+                        entry.text = fixed;
+                    }
+                }
+            }
             let arc = Arc::new(parsed);
             self.script_cache.insert(key, Arc::clone(&arc));
             arc
@@ -1277,6 +1340,7 @@ impl CatSceneVm {
 
         delta.state = Some(self.run_state.clone());
         delta.novel_mode = self.novel_mode;
+        delta.window_mode = self.window_mode();
         delta.frame_visible = self.frame_visible;
         Ok(delta)
     }
@@ -1431,6 +1495,7 @@ impl CatSceneVm {
         VmTickDelta {
             state: Some(self.run_state.clone()),
             novel_mode: self.novel_mode,
+            window_mode: self.window_mode(),
             frame_visible: self.frame_visible,
             ..Default::default()
         }
@@ -2802,6 +2867,82 @@ impl CatSceneVm {
                     });
                 }
             }
+            "spline" => {
+                // spline <f0,x0,y0> <f1,x1,y1> ...（一次性多段样条位移，支持 512+256 等表达式）
+                let mut total_frames = 0u32;
+                let mut last_x = cur_x;
+                let mut last_y = cur_y;
+                let mut parsed_any = false;
+                for tok in rest {
+                    let parts: Vec<&str> = tok.split(',').collect();
+                    if parts.len() >= 3 {
+                        let f = eval_i32(parts[0], &|i| self.get_var(i), 0)
+                            .unwrap_or(0)
+                            .max(0) as u32;
+                        let px = eval_i32(parts[1], &|i| self.get_var(i), last_x).unwrap_or(last_x);
+                        let py = eval_i32(parts[2], &|i| self.get_var(i), last_y).unwrap_or(last_y);
+                        total_frames = total_frames.saturating_add(f);
+                        last_x = px;
+                        last_y = py;
+                        parsed_any = true;
+                    }
+                }
+                if parsed_any {
+                    if let Some(st) = self.stage.stage_get_mut(key) {
+                        st.x = last_x;
+                        st.y = last_y;
+                        st.continuous_anims.retain(|a| {
+                            !matches!(a, ContinuousAnim::Move { .. } | ContinuousAnim::Spline { .. })
+                        });
+                    }
+                    let dur = frames_to_ms(total_frames);
+                    if dur > 0 {
+                        self.stage.stage_push_motion(SlotMotionSpec {
+                            slot_key: key,
+                            duration_ms: dur,
+                            kind: SlotMotionKind::Move {
+                                from_x: cur_x,
+                                from_y: cur_y,
+                                to_x: last_x,
+                                to_y: last_y,
+                                ease: "ease_in_out".to_string(),
+                            },
+                        });
+                    }
+                }
+            }
+            "mcspline" => {
+                // mcspline <f0,x0,y0> <f1,x1,y1> ...（周期闭环样条路径循环微动）
+                let mut points: Vec<(u32, i32, i32)> = Vec::with_capacity(rest.len());
+                let mut prev_x = cur_x;
+                let mut prev_y = cur_y;
+                for tok in rest {
+                    let parts: Vec<&str> = tok.split(',').collect();
+                    if parts.len() >= 3 {
+                        let f = eval_i32(parts[0], &|i| self.get_var(i), 60)
+                            .unwrap_or(60)
+                            .max(1) as u32;
+                        let px = eval_i32(parts[1], &|i| self.get_var(i), prev_x).unwrap_or(prev_x);
+                        let py = eval_i32(parts[2], &|i| self.get_var(i), prev_y).unwrap_or(prev_y);
+                        let seg_ms = frames_to_ms(f).max(16);
+                        points.push((seg_ms, px, py));
+                        prev_x = px;
+                        prev_y = py;
+                    }
+                }
+                if !points.is_empty() {
+                    let start_clock_ms = self.stage.anim_clock_ms;
+                    if let Some(st) = self.stage.stage_get_mut(key) {
+                        st.continuous_anims.retain(|a| {
+                            !matches!(a, ContinuousAnim::Move { .. } | ContinuousAnim::Spline { .. })
+                        });
+                        st.continuous_anims.push(ContinuousAnim::Spline {
+                            points,
+                            start_clock_ms,
+                        });
+                    }
+                }
+            }
             // 其余动态圆弧/残影/光栅/视频控制等均安全消费
             "arc" | "pend" | "mcpend" | "after" | "vram" | "vcom" | "raster" | "raster_x"
             | "bmode" | "delay" => {}
@@ -3097,6 +3238,8 @@ fn is_layer_subcommand(s: &str) -> bool {
             | "amove1"
             | "amove2"
             | "amove3"
+            | "spline"
+            | "mcspline"
             | "scale"
             | "mscale"
             | "mcscalecos"

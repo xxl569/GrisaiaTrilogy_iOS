@@ -61,6 +61,91 @@ FORBIDDEN_ENTITLEMENTS = (
     "com.apple.private.security.container-required",
 )
 
+LANDSCAPE_ORIENTATIONS = [
+    "UIInterfaceOrientationLandscapeLeft",
+    "UIInterfaceOrientationLandscapeRight",
+]
+
+PROFILE_PROJECT_SETTINGS: dict[str, dict[str, str]] = {
+    "grisaia1": {
+        "name": "灰色的果实",
+        "icon": "res://assets/icons/app_icon.png",
+        "default_profile": "grisaia1",
+    },
+    "grisaia2": {
+        "name": "灰色的迷宫",
+        "icon": "res://assets/icons/app_icon_g2.png",
+        "default_profile": "grisaia2",
+    },
+    "grisaia3": {
+        "name": "灰色的乐园",
+        "icon": "res://assets/icons/app_icon_g3.png",
+        "default_profile": "grisaia3",
+    },
+}
+
+
+def _detect_profile_from_meta(bundle_id: str = "", exec_name: str = "", hint: str = "") -> str:
+    h = (hint or "").strip().lower()
+    if h in ("grisaia1", "grisaia2", "grisaia3"):
+        return h
+    combined = f"{bundle_id} {exec_name}".lower()
+    if "labyrinth" in combined or "grisaia2" in combined:
+        return "grisaia2"
+    if "eden" in combined or "grisaia3" in combined:
+        return "grisaia3"
+    return "grisaia1"
+
+
+def _patch_project_godot_text(orig: str, profile: str) -> str:
+    spec = PROFILE_PROJECT_SETTINGS.get(profile)
+    if not spec:
+        return orig
+    lines = orig.splitlines(keepends=True)
+    out: list[str] = []
+    in_app = False
+    saw_name = False
+    saw_icon = False
+    saw_prof = False
+
+    def _flush_missing() -> None:
+        nonlocal saw_name, saw_icon, saw_prof
+        if not saw_name:
+            out.append(f'config/name="{spec["name"]}"\n')
+            saw_name = True
+        if not saw_icon:
+            out.append(f'config/icon="{spec["icon"]}"\n')
+            saw_icon = True
+        if not saw_prof:
+            out.append(f'config/grisaia_default_profile="{spec["default_profile"]}"\n')
+            saw_prof = True
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_app:
+                _flush_missing()
+            in_app = stripped == "[application]"
+            out.append(line)
+            continue
+        if in_app:
+            if stripped.startswith("config/name="):
+                out.append(f'config/name="{spec["name"]}"\n')
+                saw_name = True
+                continue
+            if stripped.startswith("config/icon="):
+                out.append(f'config/icon="{spec["icon"]}"\n')
+                saw_icon = True
+                continue
+            if stripped.startswith("config/grisaia_default_profile="):
+                out.append(f'config/grisaia_default_profile="{spec["default_profile"]}"\n')
+                saw_prof = True
+                continue
+        out.append(line)
+    if in_app:
+        _flush_missing()
+    return "".join(out)
+
 CPU_TYPE_ARM64 = 0x0100000C
 MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGIC = 0xCAFEBABE
@@ -159,8 +244,9 @@ def parse_pck_entries(pck_path: Path) -> dict[str, Any]:
     }
 
 
-def validate_pck(pck_path: Path) -> dict[str, Any]:
+def validate_pck(pck_path: Path, profile: str = "grisaia1") -> dict[str, Any]:
     """校验 PCK 必须包含关键资源且 0 版权/桌面垃圾文件。"""
+    prof = _detect_profile_from_meta(hint=profile)
     parsed = parse_pck_entries(pck_path)
     paths = [e["path"] for e in parsed["entries"]]
     lower_paths = {p.lower(): p for p in paths}
@@ -170,19 +256,28 @@ def validate_pck(pck_path: Path) -> dict[str, Any]:
         errors.append("PCK 条目数为 0")
 
     has_text_fix = "patch/grisaia1/text_fix.json" in lower_paths
-    if not has_text_fix:
+    if prof == "grisaia1" and not has_text_fix:
         errors.append("PCK 缺少关键汉化修正表: patch/grisaia1/text_fix.json")
 
-    has_icon_raw = "assets/icons/app_icon.png" in lower_paths
+    icon_base = "app_icon_g2.png" if prof == "grisaia2" else ("app_icon_g3.png" if prof == "grisaia3" else "app_icon.png")
+    has_icon_raw = f"assets/icons/{icon_base}" in lower_paths or "assets/icons/app_icon.png" in lower_paths
     has_icon_ctex = any(
-        p.startswith(".godot/imported/app_icon.png-") and p.endswith(".ctex") for p in lower_paths
+        (p.startswith(f".godot/imported/{icon_base}-") or p.startswith(".godot/imported/app_icon.png-"))
+        and p.endswith(".ctex")
+        for p in lower_paths
     )
     if not (has_icon_raw or has_icon_ctex):
-        errors.append("PCK 缺少应用图标资源: assets/icons/app_icon.png 或对应 .ctex")
+        errors.append(f"PCK 缺少应用图标资源: assets/icons/{icon_base} 或对应 .ctex")
 
     has_gdext = "grisaia.gdextension" in lower_paths
     if not has_gdext:
         errors.append("PCK 缺少 GDExtension 描述文件: grisaia.gdextension")
+
+    if prof == "grisaia2":
+        for req_script in ("scripts/meta_scenario_select_panel.gd", "scripts/meta_short_story_panel.gd"):
+            alt_gdc = req_script + "c"
+            if req_script not in lower_paths and alt_gdc not in lower_paths:
+                errors.append(f"PCK 缺少第二部独有界面脚本: {req_script}")
 
     has_font = any(
         p.startswith("assets/fonts/") and (p.endswith(".ttf") or p.endswith(".ttf.import"))
@@ -197,6 +292,7 @@ def validate_pck(pck_path: Path) -> dict[str, Any]:
 
     return {
         "ok": len(errors) == 0,
+        "profile": prof,
         "pck_path": str(pck_path),
         "file_size": parsed["file_size"],
         "engine_version": parsed["engine_version"],
@@ -457,45 +553,59 @@ def cmd_export_pck(args: argparse.Namespace) -> int:
     project_dir = Path(args.project).resolve()
     out_pck = Path(args.output).resolve()
     out_pck.parent.mkdir(parents=True, exist_ok=True)
+    profile = _detect_profile_from_meta(exec_name=args.preset, hint=getattr(args, "profile", ""))
 
-    if not args.skip_import:
-        rc_imp, out_imp = _run_with_timeout(
-            [str(godot_exe), "--headless", "--path", str(project_dir), "--import", "--quit"],
+    proj_cfg = project_dir / "project.godot"
+    orig_proj_bytes: bytes | None = None
+    try:
+        if proj_cfg.is_file() and getattr(args, "profile", ""):
+            orig_proj_bytes = proj_cfg.read_bytes()
+            patched_text = _patch_project_godot_text(orig_proj_bytes.decode("utf-8"), profile)
+            if patched_text.encode("utf-8") != orig_proj_bytes:
+                proj_cfg.write_text(patched_text, encoding="utf-8", newline="\n")
+                print(f"[INFO] 已临时切换 project.godot 默认配置为 {profile} ({PROFILE_PROJECT_SETTINGS[profile]['name']})")
+
+        if not args.skip_import:
+            rc_imp, out_imp = _run_with_timeout(
+                [str(godot_exe), "--headless", "--path", str(project_dir), "--import", "--quit"],
+                cwd=REPO_ROOT,
+                timeout_sec=args.timeout,
+            )
+            if rc_imp == 124:
+                print(out_imp, file=sys.stderr)
+                return 124
+
+        if out_pck.exists():
+            out_pck.unlink()
+
+        rc, out = _run_with_timeout(
+            [
+                str(godot_exe),
+                "--headless",
+                "--path",
+                str(project_dir),
+                "--export-pack",
+                args.preset,
+                str(out_pck),
+            ],
             cwd=REPO_ROOT,
             timeout_sec=args.timeout,
         )
-        if rc_imp == 124:
-            print(out_imp, file=sys.stderr)
-            return 124
+        if rc != 0 or not out_pck.is_file():
+            print(f"[FAIL] Godot --export-pack 失败 (rc={rc})\n{out}", file=sys.stderr)
+            return rc if rc != 0 else 1
+    finally:
+        if orig_proj_bytes is not None and not getattr(args, "persist_profile", False):
+            proj_cfg.write_bytes(orig_proj_bytes)
 
-    if out_pck.exists():
-        out_pck.unlink()
-
-    rc, out = _run_with_timeout(
-        [
-            str(godot_exe),
-            "--headless",
-            "--path",
-            str(project_dir),
-            "--export-pack",
-            args.preset,
-            str(out_pck),
-        ],
-        cwd=REPO_ROOT,
-        timeout_sec=args.timeout,
-    )
-    if rc != 0 or not out_pck.is_file():
-        print(f"[FAIL] Godot --export-pack 失败 (rc={rc})\n{out}", file=sys.stderr)
-        return rc if rc != 0 else 1
-
-    val = validate_pck(out_pck)
+    val = validate_pck(out_pck, profile=profile)
     if not val["ok"]:
         print(f"[FAIL] PCK 校验未通过: {json.dumps(val, ensure_ascii=False, indent=2)}", file=sys.stderr)
         return 1
 
     print(
         f"[PASS] PCK 导出并校验通过: {out_pck} "
-        f"(size={val['file_size']} B, files={val['file_count']}, "
+        f"(profile={profile}, size={val['file_size']} B, files={val['file_count']}, "
         f"text_fix={val['has_text_fix']}, icon_raw={val['has_icon_raw']}, icon_ctex={val['has_icon_ctex']})"
     )
     return 0
@@ -515,11 +625,21 @@ def cmd_prepare_shell(args: argparse.Namespace) -> int:
         if not info_path.is_file():
             print(f"[FAIL] .app 缺少 Info.plist: {info_path}", file=sys.stderr)
             return 1
-        info = plistlib.loads(info_path.read_bytes())
+        raw_info_bytes = info_path.read_bytes()
+        info_fmt = plistlib.FMT_BINARY if raw_info_bytes.startswith(b"bplist") else plistlib.FMT_XML
+        info = plistlib.loads(raw_info_bytes)
         exec_name = str(info.get("CFBundleExecutable", "")).strip()
         if not exec_name:
             print("[FAIL] Info.plist 缺少 CFBundleExecutable", file=sys.stderr)
             return 1
+
+        # 强制锁定双向横屏（禁止 iOS 启动或旋转进入竖屏；Mach-O ldid 单文件伪签不绑定 CSSLOT_INFOSLOT）
+        info["UISupportedInterfaceOrientations"] = list(LANDSCAPE_ORIENTATIONS)
+        info["UISupportedInterfaceOrientations~ipad"] = list(LANDSCAPE_ORIENTATIONS)
+        info["UIInterfaceOrientation"] = "UIInterfaceOrientationLandscapeRight"
+        info["UIRequiresFullScreen"] = True
+        info_path.write_bytes(plistlib.dumps(info, fmt=info_fmt))
+        print("[INFO] 已锁定 Info.plist 为双向横屏 (LandscapeLeft / LandscapeRight)")
 
         _clean_app_bundle(tmp_app, remove_all_pck=args.strip_pck)
         count = _write_app_to_zip(tmp_app, out_zip, exec_name)
@@ -533,11 +653,6 @@ def cmd_package(args: argparse.Namespace) -> int:
     pck_path = Path(args.pck).resolve()
     out_ipa = Path(args.output).resolve()
 
-    pck_check = validate_pck(pck_path)
-    if not pck_check["ok"]:
-        print(f"[FAIL] 输入 PCK 校验未通过: {pck_check['errors']}", file=sys.stderr)
-        return 1
-
     ent_path = Path(args.entitlements).resolve() if args.entitlements else (REPO_ROOT / "Entitlements_TrollStore.plist")
     ldid_exe = _find_ldid(args.ldid)
 
@@ -548,11 +663,31 @@ def cmd_package(args: argparse.Namespace) -> int:
             print(f"[FAIL] 母包缺少 Info.plist: {info_path}", file=sys.stderr)
             return 1
 
-        info = plistlib.loads(info_path.read_bytes())
+        raw_info_bytes = info_path.read_bytes()
+        info_fmt = plistlib.FMT_BINARY if raw_info_bytes.startswith(b"bplist") else plistlib.FMT_XML
+        info = plistlib.loads(raw_info_bytes)
         exec_name = str(info.get("CFBundleExecutable", "")).strip()
         if not exec_name:
             print("[FAIL] Info.plist 缺少 CFBundleExecutable", file=sys.stderr)
             return 1
+
+        detected_profile = _detect_profile_from_meta(
+            bundle_id=str(info.get("CFBundleIdentifier", "")),
+            exec_name=exec_name,
+            hint=getattr(args, "profile", ""),
+        )
+        pck_check = validate_pck(pck_path, profile=detected_profile)
+        if not pck_check["ok"]:
+            print(f"[FAIL] 输入 PCK 校验未通过 ({detected_profile}): {pck_check['errors']}", file=sys.stderr)
+            return 1
+
+        # 强制锁定双向横屏（禁止 iOS 启动或旋转进入竖屏；Mach-O ldid 单文件伪签不绑定 CSSLOT_INFOSLOT）
+        info["UISupportedInterfaceOrientations"] = list(LANDSCAPE_ORIENTATIONS)
+        info["UISupportedInterfaceOrientations~ipad"] = list(LANDSCAPE_ORIENTATIONS)
+        info["UIInterfaceOrientation"] = "UIInterfaceOrientationLandscapeRight"
+        info["UIRequiresFullScreen"] = True
+        info_path.write_bytes(plistlib.dumps(info, fmt=info_fmt))
+        print("[INFO] 已锁定 Info.plist 为双向横屏 (LandscapeLeft / LandscapeRight)")
 
         exec_path = app_dir / exec_name
         if not exec_path.is_file():
@@ -682,6 +817,9 @@ def cmd_verify_ipa(args: argparse.Namespace) -> int:
                 "LSSupportsOpeningDocumentsInPlace": info.get("LSSupportsOpeningDocumentsInPlace"),
                 "ITSAppUsesNonExemptEncryption": info.get("ITSAppUsesNonExemptEncryption"),
                 "MinimumOSVersion": info.get("MinimumOSVersion"),
+                "UIInterfaceOrientation": info.get("UIInterfaceOrientation"),
+                "UISupportedInterfaceOrientations": info.get("UISupportedInterfaceOrientations"),
+                "UISupportedInterfaceOrientations~ipad": info.get("UISupportedInterfaceOrientations~ipad"),
             }
             report["info_plist_checks"] = plist_checks
             # 若 Info.plist 为 XML 文本，拦截关键键重复定义（防 additional_plist_content 与导出选项冲突）
@@ -703,6 +841,15 @@ def cmd_verify_ipa(args: argparse.Namespace) -> int:
                 errors.append("Info.plist 缺少 LSSupportsOpeningDocumentsInPlace=true")
             if plist_checks["ITSAppUsesNonExemptEncryption"] is not False:
                 errors.append("Info.plist 缺少 ITSAppUsesNonExemptEncryption=false")
+            for orient_key in ("UISupportedInterfaceOrientations", "UISupportedInterfaceOrientations~ipad"):
+                orients = info.get(orient_key)
+                if not isinstance(orients, list) or not orients:
+                    errors.append(f"Info.plist 缺少 {orient_key}")
+                else:
+                    if any("Portrait" in str(o) for o in orients):
+                        errors.append(f"Info.plist {orient_key} 禁止包含竖屏方向: {orients}")
+                    if not all(o in orients for o in LANDSCAPE_ORIENTATIONS):
+                        errors.append(f"Info.plist {orient_key} 缺少双向横屏配置: {orients}")
 
         # 4. 校验主可执行文件权限位、Mach-O arm64 与内嵌三大 TrollStore 权限
         if exec_name:
@@ -748,10 +895,16 @@ def cmd_verify_ipa(args: argparse.Namespace) -> int:
             if pck_entry not in names:
                 errors.append(f"缺少与主可执行文件同名的 PCK: {pck_entry}")
             else:
+                detected_profile = _detect_profile_from_meta(
+                    bundle_id=report.get("bundle_identifier", ""),
+                    exec_name=exec_name,
+                    hint=getattr(args, "profile", ""),
+                )
+                report["profile"] = detected_profile
                 with tempfile.TemporaryDirectory(prefix="grisaia_verify_pck_") as td:
                     tmp_pck = Path(td) / f"{exec_name}.pck"
                     tmp_pck.write_bytes(zf.read(pck_entry))
-                    pck_val = validate_pck(tmp_pck)
+                    pck_val = validate_pck(tmp_pck, profile=detected_profile)
                     report["pck_validation"] = pck_val
                     if not pck_val["ok"]:
                         errors.extend(pck_val["errors"])
@@ -782,6 +935,8 @@ def main() -> int:
     p_exp.add_argument("--godot", default=None, help="Godot 4.3 可执行文件路径")
     p_exp.add_argument("--project", default=str(REPO_ROOT / "project"), help="Godot 工程目录")
     p_exp.add_argument("--preset", default="iOS", help="导出预设名（默认 iOS）")
+    p_exp.add_argument("--profile", default="", help="目标作品 Profile（grisaia1 / grisaia2 / grisaia3，指定时临时写入 project.godot）")
+    p_exp.add_argument("--persist-profile", action="store_true", help="导出后保留对 project.godot 的 profile 修改")
     p_exp.add_argument("--output", default=str(REPO_ROOT / "build" / "ios" / "Grisaia1_iOS.pck"), help="输出 .pck 路径")
     p_exp.add_argument("--timeout", type=int, default=90, help="单步硬超时秒数")
     p_exp.add_argument("--skip-import", action="store_true", help="跳过前置 --import")
@@ -795,6 +950,7 @@ def main() -> int:
     p_pkg.add_argument("--app-shell", required=True, help="Shell.zip 或 *.app 目录")
     p_pkg.add_argument("--pck", required=True, help="最新导出的 .pck 路径")
     p_pkg.add_argument("--output", required=True, help="输出 .ipa 路径")
+    p_pkg.add_argument("--profile", default="", help="目标作品 Profile（留空自动根据 Info.plist 推断）")
     p_pkg.add_argument("--entitlements", default=None, help="Entitlements_TrollStore.plist 路径")
     p_pkg.add_argument("--ldid", default=None, help="ldid 可执行文件路径")
     p_pkg.add_argument("--skip-sign", action="store_true", help="跳过 ldid 签名（适用于 macOS 已预签场景）")
@@ -802,6 +958,7 @@ def main() -> int:
 
     p_ver = sub.add_parser("verify-ipa", help="跨平台硬校验 .ipa 并落盘 ipa_report.json")
     p_ver.add_argument("--ipa", required=True, help="待验真的 .ipa 路径")
+    p_ver.add_argument("--profile", default="", help="目标作品 Profile（留空自动根据 Info.plist 推断）")
     p_ver.add_argument("--report", default=str(REPO_ROOT / "reports" / "ipa_report.json"), help="验真报告输出路径")
 
     ns = parser.parse_args()

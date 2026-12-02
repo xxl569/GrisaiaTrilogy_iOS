@@ -17,6 +17,8 @@ signal game_end_requested
 
 const FONT_PATH := "res://assets/fonts/WenQuanYiMicroHei-CN.ttf"
 const MAX_TABS := 22
+const VISIBLE_TAB_SLOTS := 12 # 单行最多展示 10 常规页 + QL + Auto，绝不溢屏
+const NORMAL_TABS_PER_GROUP := 10
 const CARDS_PER_PAGE := 8
 
 var _runtime: Node = null
@@ -27,10 +29,16 @@ var _mode: String = "save" # "save" | "load"
 var _from_title: bool = false
 var _current_tab: String = "01"
 var _tabs: PackedStringArray = PackedStringArray()
+var _normal_tabs: PackedStringArray = PackedStringArray()
+var _special_tabs: PackedStringArray = PackedStringArray()
+var _use_tab_groups: bool = false
+var _page_group: int = 0 # 0: 01~10, 1: 11~20
+var _visible_tab_names: PackedStringArray = PackedStringArray()
 var _current_page_items: Array = []
 
 var _title_label: Label = null
 var _hint_label: Label = null
+var _page_group_btn: Button = null
 var _tab_buttons: Array[Button] = []
 var _cards: Array[Dictionary] = []
 var _btn_all_delete: Button = null
@@ -97,7 +105,7 @@ func _style_btn(btn: Button, active: bool) -> void:
 func _build_ui() -> void:
 	var bg := ColorRect.new()
 	bg.name = "DimBg"
-	bg.color = Color(0.04, 0.05, 0.09, 0.92)
+	bg.color = Color(0.04, 0.05, 0.09, 0.96)
 	bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(bg)
 	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -136,7 +144,7 @@ func _build_ui() -> void:
 	_hint_label.add_theme_color_override("font_color", Color(0.76, 0.84, 0.96, 0.95))
 	top_bar.add_child(_hint_label)
 
-	# 页签栏（预分配 MAX_TABS 按钮，第一部显示 11 个：01..09 + QL + Auto）
+	# 页签栏（预分配 1 个切页组按钮 + 12 个固定页签槽：G1 显示 11 槽，G2 启用 01~10 / 11~20 切页组 + QL + Auto，绝不溢屏）
 	var tab_bar := HBoxContainer.new()
 	tab_bar.name = "TabBar"
 	tab_bar.position = Vector2(20.0, 52.0)
@@ -145,7 +153,13 @@ func _build_ui() -> void:
 	tab_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(tab_bar)
 
-	for i in range(MAX_TABS):
+	_page_group_btn = _make_font_btn("SavePageGroupBtn", "01~10 ⇄", 13)
+	_page_group_btn.custom_minimum_size = Vector2(92.0, 32.0)
+	_page_group_btn.visible = false
+	_page_group_btn.gui_input.connect(_on_page_group_gui_input)
+	tab_bar.add_child(_page_group_btn)
+
+	for i in range(VISIBLE_TAB_SLOTS):
 		var tb := _make_font_btn("SaveTab_%d" % i, "", 14)
 		tb.custom_minimum_size = Vector2(64.0, 32.0)
 		tb.visible = false
@@ -326,12 +340,59 @@ func setup(runtime_node: Node, audio_mgr: Node) -> void:
 		_tabs = _runtime.call("get_save_tabs")
 	else:
 		_tabs = PackedStringArray(["01", "02", "03", "04", "05", "06", "07", "08", "09", "QL", "Auto"])
-	for i in range(MAX_TABS):
-		if i < _tabs.size():
-			_tab_buttons[i].text = str(_tabs[i])
+	_normal_tabs = PackedStringArray()
+	_special_tabs = PackedStringArray()
+	for t in _tabs:
+		var ts := str(t)
+		if ts == "QL" or ts == "Auto":
+			_special_tabs.append(ts)
+		else:
+			_normal_tabs.append(ts)
+	_use_tab_groups = _tabs.size() > VISIBLE_TAB_SLOTS
+	_page_group = 0
+	_refresh_tab_bar_slots()
+
+
+func _refresh_tab_bar_slots() -> void:
+	_visible_tab_names = PackedStringArray()
+	if _use_tab_groups:
+		var total_groups := maxi(1, int(ceil(float(_normal_tabs.size()) / float(NORMAL_TABS_PER_GROUP))))
+		_page_group = clampi(_page_group, 0, total_groups - 1)
+		var g_start := _page_group * NORMAL_TABS_PER_GROUP
+		var g_end := mini(g_start + NORMAL_TABS_PER_GROUP, _normal_tabs.size())
+		if _page_group_btn != null:
+			_page_group_btn.visible = true
+			var first_lbl := str(_normal_tabs[g_start]) if g_start < _normal_tabs.size() else "01"
+			var last_lbl := str(_normal_tabs[g_end - 1]) if g_end > g_start else "10"
+			_page_group_btn.text = "%s~%s ⇄" % [first_lbl, last_lbl]
+			_style_btn(_page_group_btn, _page_group > 0)
+		for i in range(g_start, g_end):
+			_visible_tab_names.append(_normal_tabs[i])
+		for st in _special_tabs:
+			_visible_tab_names.append(st)
+	else:
+		if _page_group_btn != null:
+			_page_group_btn.visible = false
+		for t in _tabs:
+			_visible_tab_names.append(t)
+
+	var btn_w := 64.0 if not _use_tab_groups else 62.0
+	for i in range(_tab_buttons.size()):
+		if i < _visible_tab_names.size():
+			_tab_buttons[i].text = str(_visible_tab_names[i])
+			_tab_buttons[i].custom_minimum_size = Vector2(btn_w, 32.0)
 			_tab_buttons[i].visible = true
 		else:
 			_tab_buttons[i].visible = false
+
+
+func _sync_group_for_tab(tab_name: String) -> void:
+	if not _use_tab_groups:
+		return
+	for i in range(_normal_tabs.size()):
+		if str(_normal_tabs[i]) == tab_name:
+			_page_group = int(i / NORMAL_TABS_PER_GROUP)
+			return
 
 
 func open_panel(mode: String, from_title: bool = false, initial_tab: String = "") -> void:
@@ -343,9 +404,17 @@ func open_panel(mode: String, from_title: bool = false, initial_tab: String = ""
 		_current_tab = "01"
 	if _mode == "save" and (_current_tab == "QL" or _current_tab == "Auto"):
 		_current_tab = "01"
+	_sync_group_for_tab(_current_tab)
 
+	var first_norm := str(_normal_tabs[0]) if not _normal_tabs.is_empty() else "01"
+	var last_norm := str(_normal_tabs[_normal_tabs.size() - 1]) if not _normal_tabs.is_empty() else "09"
+	var total_slots := _tabs.size() * CARDS_PER_PAGE
 	_title_label.text = "SAVE / 存档" if _mode == "save" else "LOAD / 读档"
-	_hint_label.text = "点击任意 01~09 槽位保存进度（QL/Auto 仅供读取）" if _mode == "save" else "点击已有存档读取进度"
+	_hint_label.text = (
+		"点击任意 %s~%s 槽位保存进度（共 %d 槽，QL/Auto 仅供读取）" % [first_norm, last_norm, total_slots]
+		if _mode == "save"
+		else "点击已有存档读取进度（共 %d 页签 / %d 槽）" % [_tabs.size(), total_slots]
+	)
 	_btn_title.visible = not from_title
 	visible = true
 	refresh_current_page()
@@ -365,14 +434,27 @@ func release_all_card_textures() -> void:
 
 func select_tab(tab_name: String) -> void:
 	_current_tab = tab_name
+	_sync_group_for_tab(tab_name)
+	refresh_current_page()
+
+
+func toggle_page_group() -> void:
+	if not _use_tab_groups:
+		return
+	var total_groups := maxi(1, int(ceil(float(_normal_tabs.size()) / float(NORMAL_TABS_PER_GROUP))))
+	_page_group = (_page_group + 1) % total_groups
+	var first_idx := _page_group * NORMAL_TABS_PER_GROUP
+	if first_idx < _normal_tabs.size():
+		_current_tab = str(_normal_tabs[first_idx])
 	refresh_current_page()
 
 
 func refresh_current_page() -> void:
 	if _runtime == null:
 		return
-	for i in range(mini(_tabs.size(), _tab_buttons.size())):
-		var tname := str(_tabs[i])
+	_refresh_tab_bar_slots()
+	for i in range(mini(_visible_tab_names.size(), _tab_buttons.size())):
+		var tname := str(_visible_tab_names[i])
 		var active := tname == _current_tab
 		_style_btn(_tab_buttons[i], active)
 		# Save 模式下 QL / Auto 页签仅可查看与删除，不可手动覆写
@@ -463,11 +545,17 @@ func _is_left_or_touch_press(event: InputEvent) -> bool:
 	return false
 
 
+func _on_page_group_gui_input(event: InputEvent) -> void:
+	if _is_left_or_touch_press(event):
+		get_viewport().set_input_as_handled()
+		toggle_page_group()
+
+
 func _on_tab_gui_input(event: InputEvent, idx: int) -> void:
 	if _is_left_or_touch_press(event):
 		get_viewport().set_input_as_handled()
-		if idx >= 0 and idx < _tabs.size():
-			select_tab(str(_tabs[idx]))
+		if idx >= 0 and idx < _visible_tab_names.size():
+			select_tab(str(_visible_tab_names[idx]))
 
 
 func _on_card_gui_input(event: InputEvent, slot_idx: int) -> void:
@@ -519,6 +607,8 @@ func get_debug_stats() -> Dictionary:
 		"mode": _mode,
 		"tab": _current_tab,
 		"tab_count": _tabs.size(),
+		"page_group": _page_group,
+		"use_tab_groups": _use_tab_groups,
 		"card_pool_size": _cards.size(),
 		"live_card_textures": live_tex,
 		"runtime_add_child_count": _runtime_add_child_count,
@@ -532,9 +622,15 @@ func get_card_global_rect(slot_idx: int) -> Rect2:
 
 
 func get_tab_global_rect(tab_name: String) -> Rect2:
-	for i in range(_tabs.size()):
-		if str(_tabs[i]) == tab_name:
+	for i in range(_visible_tab_names.size()):
+		if str(_visible_tab_names[i]) == tab_name and i < _tab_buttons.size() and _tab_buttons[i].visible:
 			return _tab_buttons[i].get_global_rect()
+	return Rect2()
+
+
+func get_page_group_btn_global_rect() -> Rect2:
+	if _page_group_btn != null and _page_group_btn.visible:
+		return _page_group_btn.get_global_rect()
 	return Rect2()
 
 

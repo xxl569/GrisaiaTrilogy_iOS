@@ -16,7 +16,7 @@ use cs2_core::text_fix::ControlCodeCheckMode;
 
 const G1_ROOT: &str = r"U:\anti\yz\raw_games\灰色的果实";
 const G1_PATCH_V12: &str = r"U:\垃圾\新建文件夹\新建文件夹\灰色的果实-翻译补丁v1.2";
-const G2_ROOT: &str = r"U:\anti\yz\raw_games\灰色的迷宫";
+const G2_ROOT: &str = r"U:\anti\yz\raw_games\灰色的迷宫\灰色的迷宫";
 const G3_ROOT: &str = r"U:\BaiduNetdiskDownload\新建文件夹\灰色的乐园";
 
 #[test]
@@ -37,8 +37,8 @@ fn test_full_trilogy_multithreaded_sweep() {
         mount_audio_archives: true,
     })
     .unwrap();
-    assert!(vfs1.open_container_fds() <= 10);
-    assert!(vfs1.mapped_container_count() <= 10);
+    assert_eq!(vfs1.open_container_fds(), 0);
+    assert!(vfs1.mapped_container_count() > 0);
 
     let (vfs2, vhash2) = mount_game_vfs(&GameMountConfig {
         game_id: GameId::Grisaia2,
@@ -50,8 +50,8 @@ fn test_full_trilogy_multithreaded_sweep() {
         mount_audio_archives: true,
     })
     .unwrap();
-    assert!(vfs2.open_container_fds() <= 10);
-    assert!(vfs2.mapped_container_count() <= 10);
+    assert_eq!(vfs2.open_container_fds(), 0);
+    assert!(vfs2.mapped_container_count() >= 18);
 
     let (vfs3, vhash3) = mount_game_vfs(&GameMountConfig {
         game_id: GameId::Grisaia3,
@@ -63,8 +63,8 @@ fn test_full_trilogy_multithreaded_sweep() {
         mount_audio_archives: true,
     })
     .unwrap();
-    assert!(vfs3.open_container_fds() <= 10);
-    assert!(vfs3.mapped_container_count() <= 10);
+    assert_eq!(vfs3.open_container_fds(), 0);
+    assert!(vfs3.mapped_container_count() > 0);
 
     // 2. 验证三部曲 PE 密钥提取
     assert_eq!(

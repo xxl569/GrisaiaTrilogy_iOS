@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use crate::audio::AudioStageState;
 use crate::config::CgGroup;
 use crate::error::{Cs2Error, Result};
-use crate::profile::{BgmTrackSpec, GameId, GameProfile, MovieEntrySpec, RecollectionSceneSpec};
+use crate::profile::{
+    BgmTrackSpec, GameId, GameProfile, MovieEntrySpec, RecollectionSceneSpec, ShortStorySpec,
+    UnlockPredicate,
+};
 use crate::stage::StageSnapshot;
 
 /// 存档文件格式版本号。
@@ -259,7 +262,7 @@ impl GlobalState {
         (self.prefs.master_volume * self.prefs.voice_volume * ch_vol).clamp(0.0, 1.0)
     }
 
-    /// 同步角色音量到全局 `#670..=695` 变量段（按 Profile 绑定表）。
+    /// 同步分角色独立音量（`#670..=695`）与分角色独立开关（如第二部 `#760..=770`）到全局整型变量段。
     pub fn sync_char_volumes_to_global_vars(&mut self, profile: &GameProfile) {
         for spec in profile.char_volumes {
             let v = self
@@ -270,6 +273,38 @@ impl GlobalState {
                 .unwrap_or(1.0);
             let pct = (v.clamp(0.0, 1.0) * 100.0).round() as i32;
             self.global_vars.insert(spec.global_var_idx, pct);
+            if let Some(enable_var_idx) = spec.enable_global_var_idx {
+                let on = self
+                    .prefs
+                    .char_enabled
+                    .get(&spec.char_id)
+                    .copied()
+                    .unwrap_or(true);
+                self.global_vars.insert(enable_var_idx, if on { 1 } else { 0 });
+            }
+        }
+    }
+
+    /// 评估跨作品通用解锁谓词（支持 `Always` / `VarNonZero` / `VarGte` / `VarBit` / `AnyOf` / `AllOf`）。
+    pub fn eval_unlock_predicate(&self, pred: UnlockPredicate) -> bool {
+        match pred {
+            UnlockPredicate::Always => true,
+            UnlockPredicate::VarNonZero(idx) => {
+                self.global_vars.get(&idx).copied().unwrap_or(0) != 0
+            }
+            UnlockPredicate::VarGte(idx, min_v) => {
+                self.global_vars.get(&idx).copied().unwrap_or(0) >= min_v
+            }
+            UnlockPredicate::VarBit(idx, bit) => {
+                if bit >= 32 {
+                    false
+                } else {
+                    let val = self.global_vars.get(&idx).copied().unwrap_or(0);
+                    (val & (1i32 << bit)) != 0
+                }
+            }
+            UnlockPredicate::AnyOf(list) => list.iter().any(|&p| self.eval_unlock_predicate(p)),
+            UnlockPredicate::AllOf(list) => list.iter().all(|&p| self.eval_unlock_predicate(p)),
         }
     }
 
@@ -315,9 +350,9 @@ impl GlobalState {
         {
             return true;
         }
-        match track.unlock_global_var {
-            None => self.is_extra_unlocked(),
-            Some(vidx) => self.global_vars.get(&vidx).copied().unwrap_or(0) > 0,
+        match track.unlock_predicate {
+            UnlockPredicate::Always => self.is_extra_unlocked(),
+            pred => self.eval_unlock_predicate(pred),
         }
     }
 
@@ -332,27 +367,31 @@ impl GlobalState {
         {
             return true;
         }
-        match mv.unlock_global_var {
-            None => true,
-            Some((vidx, min_v)) => self.global_vars.get(&vidx).copied().unwrap_or(0) >= min_v,
-        }
+        self.eval_unlock_predicate(mv.unlock_predicate)
     }
 
-    /// 判断指定场景回想是否已解锁。
+    /// 判断指定场景回想（常规剧情回想或 H 回想）是否已解锁。
     pub fn is_recollection_unlocked(&self, rec: &RecollectionSceneSpec) -> bool {
         if self.prefs.preview_unlock_all {
             return true;
         }
-        if self
-            .global_vars
-            .get(&rec.unlock_global_var)
-            .copied()
-            .unwrap_or(0)
-            != 0
-        {
+        if self.eval_unlock_predicate(rec.unlock_predicate) {
             return true;
         }
         self.cleared_routes.contains(rec.script_name)
+    }
+
+    /// 判断指定短篇集条目是否已解锁（受 `preview_unlock_all` 无损预览控制）。
+    pub fn is_short_story_unlocked(&self, ss: &ShortStorySpec) -> bool {
+        if self.prefs.preview_unlock_all {
+            return true;
+        }
+        self.eval_unlock_predicate(ss.unlock_predicate)
+    }
+
+    /// 判断指定短篇集条目是否已读（检查 `$717/$718` 对应位掩码）。
+    pub fn is_short_story_read(&self, ss: &ShortStorySpec) -> bool {
+        self.eval_unlock_predicate(UnlockPredicate::VarBit(ss.read_global_var, ss.read_bit))
     }
 
     /// 序列化为确定性 UTF-8 JSON 字符串。

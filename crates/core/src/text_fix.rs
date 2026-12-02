@@ -431,3 +431,33 @@ pub fn verify_cs2_control_codes(orig: &str, translated: &str) -> std::result::Re
     }
     Ok(())
 }
+
+/// 第二部《灰色的迷宫》只读原盘单处已知残留 Shift-JIS 场景标题定向修复（不动原盘）。
+///
+/// 实盘证据：`Grisaia2_cn.cpk` 内 `scene/dave_select_00.cst` 条目 0/1 保留了未汉化的日文 Shift-JIS 字节
+/// （GB18030 解码为 `僨僀僽嫵庼偺敳偒傑偔傝Channel`），而在同源 `dave_start.cst` 中正确汉化为「戴夫教授的冲冲频道」。
+const G2_DAVE_MOJIBAKE_TITLE: &str = "僨僀僽嫵庼偺敳偒傑偔傝Channel";
+const G2_DAVE_FIXED_TITLE: &str = "戴夫教授的冲冲频道";
+
+/// 在解析/执行层对指定作品的已知只读原盘缺陷执行定向无损归一（返回 `Some(修复后文本)` 或 `None`）。
+pub fn apply_builtin_script_fix(
+    game_id: crate::profile::GameId,
+    script_name: &str,
+    entry_kind_lo: u8,
+    text: &str,
+) -> Option<String> {
+    if game_id != crate::profile::GameId::Grisaia2 || entry_kind_lo != 0x30 {
+        return None;
+    }
+    let norm = normalize_vfs_path(script_name);
+    let stem = norm
+        .rsplit('/')
+        .next()
+        .unwrap_or(&norm)
+        .strip_suffix(".cst")
+        .unwrap_or(&norm);
+    if stem == "dave_select_00" && text.contains(G2_DAVE_MOJIBAKE_TITLE) {
+        return Some(text.replace(G2_DAVE_MOJIBAKE_TITLE, G2_DAVE_FIXED_TITLE));
+    }
+    None
+}

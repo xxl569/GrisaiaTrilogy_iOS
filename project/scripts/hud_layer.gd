@@ -101,6 +101,8 @@ var _mode_badge: Label = null
 var _ui_hidden: bool = false
 var _frame_visible: bool = true
 var _novel_mode: bool = false
+var _window_mode: String = "meswnd"
+var _is_meswnd02: bool = false
 var _hud_enabled: bool = false
 
 # 打字机状态
@@ -1091,6 +1093,15 @@ func complete_typing_instantly() -> void:
 	_update_ruby_visibility()
 
 
+## 仅同步窗口模式（避免非对白 Delta 切换 meswnd02 时漏掉隐藏 click.hg3）。
+func sync_window_mode_from_delta(delta_dict: Dictionary) -> void:
+	var new_novel := bool(delta_dict.get("novel_mode", _novel_mode))
+	_window_mode = str(delta_dict.get("window_mode", "novel" if new_novel else _window_mode)).strip_edges().to_lower()
+	_is_meswnd02 = bool(delta_dict.get("is_meswnd02", (not new_novel) and (_window_mode == "meswnd02")))
+	if _is_meswnd02 and _wait_icon != null:
+		_wait_icon.visible = false
+
+
 ## 从 Cs2Runtime 下发的 Delta 渲染对白、说话人、富文本 spans、Ruby 注音与 NVL 模式。
 func apply_dialogue_delta(delta_dict: Dictionary) -> void:
 	var new_novel := bool(delta_dict.get("novel_mode", false))
@@ -1101,6 +1112,10 @@ func apply_dialogue_delta(delta_dict: Dictionary) -> void:
 
 	var mode_switched := (new_novel != _novel_mode)
 	_novel_mode = new_novel
+	_window_mode = str(delta_dict.get("window_mode", "novel" if new_novel else "meswnd")).strip_edges().to_lower()
+	_is_meswnd02 = bool(delta_dict.get("is_meswnd02", (not new_novel) and (_window_mode == "meswnd02")))
+	if _is_meswnd02 and _wait_icon != null:
+		_wait_icon.visible = false
 	_frame_visible = new_frame_vis
 	if _ui_content != null:
 		_ui_content.visible = (not _ui_hidden) and _frame_visible
@@ -1489,7 +1504,7 @@ func _process(delta: float) -> void:
 func _update_wait_icon(delta: float, show_icon: bool) -> void:
 	if _wait_icon == null:
 		return
-	if not show_icon:
+	if not show_icon or _is_meswnd02 or _window_mode == "meswnd02":
 		_wait_icon.visible = false
 		return
 	_wait_icon.visible = true
@@ -1593,6 +1608,9 @@ func get_typewriter_state() -> Dictionary:
 		"total_chars": _total_visible_chars,
 		"complete": is_typing_complete(),
 		"novel_mode": _novel_mode,
+		"window_mode": _window_mode,
+		"is_meswnd02": _is_meswnd02,
+		"wait_icon_visible": _wait_icon != null and _wait_icon.visible,
 		"ui_hidden": _ui_hidden,
 		"frame_visible": _frame_visible,
 		"active_touches": _active_touches.size(),

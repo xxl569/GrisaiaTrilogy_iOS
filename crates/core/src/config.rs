@@ -42,9 +42,10 @@ pub fn parse_nametable_csv(
         let Ok(char_id) = strip_quotes(cols[0]).parse::<i32>() else {
             continue;
         };
+        let display_name = normalize_nametable_brackets(strip_quotes(cols[1]), policy);
         entries.push(NameTableEntry {
             char_id,
-            display_name: strip_quotes(cols[1]).to_string(),
+            display_name,
             voice_prefix: strip_quotes(cols[2]).to_string(),
             format_pattern: cols
                 .get(3)
@@ -53,6 +54,16 @@ pub fn parse_nametable_csv(
         });
     }
     entries
+}
+
+/// 将第二部 EVB `nametable.csv` 中残留 Shift-JIS `0x8179/0x817A`（经 GB18030 误译的 `亂`/`亃`）定向归一为 `【`/`】`。
+fn normalize_nametable_brackets(raw: &str, policy: EncodingPolicy) -> String {
+    if policy == EncodingPolicy::Gb18030 {
+        if let Some(inner) = raw.strip_prefix('亂').and_then(|s| s.strip_suffix('亃')) {
+            return format!("【{inner}】");
+        }
+    }
+    raw.to_string()
 }
 
 fn strip_quotes(s: &str) -> &str {

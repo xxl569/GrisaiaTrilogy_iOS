@@ -17,12 +17,15 @@ const MetaSaveLoadPanelScript := preload("res://scripts/meta_save_load_panel.gd"
 const MetaConfigPanelScript := preload("res://scripts/meta_config_panel.gd")
 const MetaLogPanelScript := preload("res://scripts/meta_log_panel.gd")
 const MetaExtraPanelScript := preload("res://scripts/meta_extra_panel.gd")
+const MetaScenarioSelectPanelScript := preload("res://scripts/meta_scenario_select_panel.gd")
+const MetaShortStoryPanelScript := preload("res://scripts/meta_short_story_panel.gd")
 
-const INTRO_SLIDES := [
+const DEFAULT_INTRO_SLIDES := [
 	{"asset": "fwlogo", "entry": 0, "hold_sec": 1.1, "label": "Frontwing"},
 	{"asset": "10thlogo", "entry": 0, "hold_sec": 1.0, "label": "Frontwing 10th Anniversary"},
 	{"asset": "caution1", "entry": 0, "hold_sec": 1.4, "label": "18+ Caution"},
 ]
+const TITLE_LAYER_POOL_SIZE := 6
 
 const TITLE_ITEMS := [
 	{"id": "new_game", "label": "开始游戏",   "sub": "はじめから"},
@@ -37,11 +40,16 @@ var _audio_mgr: Node = null
 var _font: Font = null
 var _logical_size := Vector2(1024.0, 576.0)
 
-# Batch 3B 4 大预建元系统面板（全部在 _ready 一次性实例化，运行期严格 0 add_child）
+# 预建元系统面板与第二部独有面板（全部在 _ready 一次性实例化，运行期严格 0 add_child）
 var save_load_panel: MetaSaveLoadPanelScript = null
 var config_panel: MetaConfigPanelScript = null
 var log_panel: MetaLogPanelScript = null
 var extra_panel: MetaExtraPanelScript = null
+var scenario_select_panel: MetaScenarioSelectPanelScript = null
+var short_story_panel: MetaShortStoryPanelScript = null
+
+var _intro_slides: Array[Dictionary] = []
+var _profile_meta: Dictionary = {}
 
 # 通用确认弹窗（All Delete / 单删 / 覆盖 / 读档 / 回标题 / 退出游戏）
 var _confirm_blocker: Control = null
@@ -82,6 +90,8 @@ var _toast_tween: Tween = null
 
 # 首次启动中文 BYOA 导入指引页（未齐备前严禁调用 Cs2Runtime.init_engine*）
 var _byoa_blocker: Control = null
+var _byoa_title_lbl: Label = null
+var _byoa_steps_lbl: Label = null
 var _byoa_progress_lbl: Label = null
 var _byoa_path_lbl: Label = null
 var _byoa_missing_lbl: Label = null
@@ -102,6 +112,12 @@ func _ready() -> void:
 
 
 func _build_meta_panels() -> void:
+	scenario_select_panel = MetaScenarioSelectPanelScript.new()
+	add_child(scenario_select_panel)
+
+	short_story_panel = MetaShortStoryPanelScript.new()
+	add_child(short_story_panel)
+
 	save_load_panel = MetaSaveLoadPanelScript.new()
 	add_child(save_load_panel)
 
@@ -240,31 +256,20 @@ func _build_title_ui() -> void:
 	_title_root.add_child(fallback_bg)
 	fallback_bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
-	# title.hg3 叠层背景 (id 0..3)
-	for i in range(4):
+	# title.hg3 动态叠层槽池（固定 6 槽，G1 加载 0..5，G2 加载 3/4/5，运行期 0 add_child）
+	for i in range(TITLE_LAYER_POOL_SIZE):
 		var tr := TextureRect.new()
 		tr.name = "TitleBg_%d" % i
 		tr.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 		tr.stretch_mode = TextureRect.STRETCH_SCALE
 		tr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		tr.visible = false
 		_title_root.add_child(tr)
 		_title_bg_layers.append(tr)
 
-	# title.hg3 标题艺术字 (id 5)
-	_title_logo = TextureRect.new()
-	_title_logo.name = "TitleArtLogo"
-	_title_logo.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-	_title_logo.stretch_mode = TextureRect.STRETCH_SCALE
-	_title_logo.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_title_root.add_child(_title_logo)
-
-	# title.hg3 右下角版权条 (id 4)
-	_title_copyright = TextureRect.new()
-	_title_copyright.name = "TitleCopyright"
-	_title_copyright.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-	_title_copyright.stretch_mode = TextureRect.STRETCH_SCALE
-	_title_copyright.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_title_root.add_child(_title_copyright)
+	# 保留占位引用以兼容旧调用（实际标题图层由 _title_bg_layers 按 Profile 动态顺序渲染）
+	_title_logo = _title_bg_layers[TITLE_LAYER_POOL_SIZE - 1]
+	_title_copyright = _title_bg_layers[TITLE_LAYER_POOL_SIZE - 2]
 
 	# 居中竖排 5 项清晰中文菜单按钮（严格复刻 PC 视频布局：1024x576 下居中 y=326..538，支持 1280x720 居中缩放）
 	_title_vbox = VBoxContainer.new()
@@ -457,22 +462,22 @@ func _build_byoa_guide_ui() -> void:
 	card.add_theme_stylebox_override("panel", csb)
 	_byoa_blocker.add_child(card)
 
-	var title_lbl := Label.new()
-	title_lbl.name = "ByoaTitleLabel"
-	title_lbl.text = "《灰色的果实》首次启动 · 外置资产导入指引 (BYOA)"
-	title_lbl.position = Vector2(28.0, 20.0)
-	title_lbl.size = Vector2(736.0, 34.0)
-	title_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_byoa_title_lbl = Label.new()
+	_byoa_title_lbl.name = "ByoaTitleLabel"
+	_byoa_title_lbl.text = "《灰色的果实》首次启动 · 外置资产导入指引 (BYOA)"
+	_byoa_title_lbl.position = Vector2(28.0, 20.0)
+	_byoa_title_lbl.size = Vector2(736.0, 34.0)
+	_byoa_title_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_byoa_title_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	if _font != null:
-		title_lbl.add_theme_font_override("font", _font)
-	title_lbl.add_theme_font_size_override("font_size", 22)
-	title_lbl.add_theme_color_override("font_color", Color(1.0, 0.91, 0.56, 1.0))
-	card.add_child(title_lbl)
+		_byoa_title_lbl.add_theme_font_override("font", _font)
+	_byoa_title_lbl.add_theme_font_size_override("font_size", 22)
+	_byoa_title_lbl.add_theme_color_override("font_color", Color(1.0, 0.91, 0.56, 1.0))
+	card.add_child(_byoa_title_lbl)
 
-	var steps_lbl := Label.new()
-	steps_lbl.name = "ByoaStepsLabel"
-	steps_lbl.text = (
+	_byoa_steps_lbl = Label.new()
+	_byoa_steps_lbl.name = "ByoaStepsLabel"
+	_byoa_steps_lbl.text = (
 		"本应用采用壳肉分离架构（不含版权封包），请按以下步骤导入第一部游戏资产：\n"
 		+ "1. 打开 iPhone / iPad 自带「文件」App → 浏览 →「我的 iPhone」→「灰色的果实」；\n"
 		+ "2. 将电脑上的「果实」文件夹完整拷贝至此目录（支持 果实/、byoa/grisaia1/ 或根目录平铺，\n"
@@ -480,16 +485,16 @@ func _build_byoa_guide_ui() -> void:
 		+ "   uif_config.json 及 pcm_*.int 语音包，可选 movie/*.ogv 过场视频）；\n"
 		+ "3. 拷贝完成后切回本应用将自动重新扫描，或点击下方按钮立即启动。"
 	)
-	steps_lbl.position = Vector2(32.0, 62.0)
-	steps_lbl.size = Vector2(728.0, 146.0)
-	steps_lbl.autowrap_mode = TextServer.AUTOWRAP_ARBITRARY
-	steps_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_byoa_steps_lbl.position = Vector2(32.0, 62.0)
+	_byoa_steps_lbl.size = Vector2(728.0, 146.0)
+	_byoa_steps_lbl.autowrap_mode = TextServer.AUTOWRAP_ARBITRARY
+	_byoa_steps_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	if _font != null:
-		steps_lbl.add_theme_font_override("font", _font)
-	steps_lbl.add_theme_font_size_override("font_size", 15)
-	steps_lbl.add_theme_color_override("font_color", Color(0.92, 0.95, 1.0, 0.96))
-	steps_lbl.add_theme_constant_override("line_spacing", 4)
-	card.add_child(steps_lbl)
+		_byoa_steps_lbl.add_theme_font_override("font", _font)
+	_byoa_steps_lbl.add_theme_font_size_override("font_size", 15)
+	_byoa_steps_lbl.add_theme_color_override("font_color", Color(0.92, 0.95, 1.0, 0.96))
+	_byoa_steps_lbl.add_theme_constant_override("line_spacing", 4)
+	card.add_child(_byoa_steps_lbl)
 
 	var diag_box := Panel.new()
 	diag_box.name = "ByoaDiagBox"
@@ -564,21 +569,58 @@ func _on_byoa_rescan_btn_gui_input(event: InputEvent) -> void:
 
 func show_byoa_guide(report: Dictionary) -> void:
 	_byoa_last_report = report.duplicate(true)
+	var profile_id := str(report.get("profile", "grisaia1")).strip_edges().to_lower()
 	var found_pkgs := int(report.get("found_core_count", 0))
 	var total_pkgs := int(report.get("total_core_count", 16))
 	var pcm_found := int(report.get("pcm_found_count", 0))
 	var pcm_total := int(report.get("pcm_expected_count", 8))
 	var has_uif := bool(report.get("has_uif", false))
+	var has_evb := bool(report.get("has_evb", false))
+	var ogv_found := int(report.get("ogv_found_count", 0))
+	var ogv_total := int(report.get("ogv_expected_count", 0))
 	var scanned_dir := str(report.get("scanned_dir", ""))
 	var missing_arr: Array = report.get("missing_files", [])
 
-	_byoa_progress_lbl.text = "已识别 %d/%d 个核心封包 | uif_config.json：%s | 语音包：%d/%d" % [
-		found_pkgs,
-		total_pkgs,
-		"已就绪" if has_uif else "缺失",
-		pcm_found,
-		pcm_total,
-	]
+	if profile_id == "grisaia2":
+		if _byoa_title_lbl != null:
+			_byoa_title_lbl.text = "《灰色的迷宫》首次启动 · 外置资产导入指引 (BYOA)"
+		if _byoa_steps_lbl != null:
+			_byoa_steps_lbl.text = (
+				"本应用采用壳肉分离架构（不含版权封包），请按以下步骤导入第二部游戏资产：\n"
+				+ "1. 打开 iPhone / iPad 自带「文件」App → 浏览 →「我的 iPhone」→「灰色的迷宫」；\n"
+				+ "2. 将电脑上的「迷宫」文件夹完整拷贝至此目录（支持 迷宫/、byoa/grisaia2/ 或根目录平铺，\n"
+				+ "   需含 image.int、scene.int、bgm.int、se.int、config.int、fes.int、Grisaia2_cn.cpk 及\n"
+				+ "   完整 13 卷 pcm_a..m.int 语音包，可选 movie/*.ogv 8 条过场视频）；\n"
+				+ "3. 拷贝完成后切回本应用将自动重新扫描，或点击下方按钮立即启动。"
+			)
+		_byoa_progress_lbl.text = "已识别 %d/%d 核心包 | Grisaia2_cn.cpk：%s | 语音包：%d/%d | 影片：%d/%d" % [
+			found_pkgs,
+			total_pkgs,
+			"已就绪" if has_evb else "缺失",
+			pcm_found,
+			pcm_total,
+			ogv_found,
+			ogv_total,
+		]
+	else:
+		if _byoa_title_lbl != null:
+			_byoa_title_lbl.text = "《灰色的果实》首次启动 · 外置资产导入指引 (BYOA)"
+		if _byoa_steps_lbl != null:
+			_byoa_steps_lbl.text = (
+				"本应用采用壳肉分离架构（不含版权封包），请按以下步骤导入第一部游戏资产：\n"
+				+ "1. 打开 iPhone / iPad 自带「文件」App → 浏览 →「我的 iPhone」→「灰色的果实」；\n"
+				+ "2. 将电脑上的「果实」文件夹完整拷贝至此目录（支持 果实/、byoa/grisaia1/ 或根目录平铺，\n"
+				+ "   需含 image.int、scene.int、bgm.int、se.int、UPDATE00/01.INT、config.int、fes.int、\n"
+				+ "   uif_config.json 及 pcm_*.int 语音包，可选 movie/*.ogv 过场视频）；\n"
+				+ "3. 拷贝完成后切回本应用将自动重新扫描，或点击下方按钮立即启动。"
+			)
+		_byoa_progress_lbl.text = "已识别 %d/%d 个核心封包 | uif_config.json：%s | 语音包：%d/%d" % [
+			found_pkgs,
+			total_pkgs,
+			"已就绪" if has_uif else "缺失",
+			pcm_found,
+			pcm_total,
+		]
 	_byoa_path_lbl.text = "当前检测路径：%s" % (scanned_dir if not scanned_dir.is_empty() else "Documents/（空目录）")
 	if missing_arr.is_empty():
 		_byoa_missing_lbl.text = "核心资产已齐备，正在启动引擎..."
@@ -652,8 +694,14 @@ func setup(runtime_node: Node, logical_w: int = 1024, logical_h: int = 576, audi
 	_runtime = runtime_node
 	_audio_mgr = audio_mgr
 	_logical_size = Vector2(float(maxi(logical_w, 320)), float(maxi(logical_h, 180)))
+	_profile_meta = _runtime.call("get_profile_metadata") if (_runtime != null and _runtime.has_method("get_profile_metadata")) else {}
+	_rebuild_intro_slides_from_profile()
 	_relayout_title_for_viewport()
 	_load_vfs_title_and_modal_assets()
+	if scenario_select_panel != null:
+		scenario_select_panel.setup(runtime_node, logical_w, logical_h, audio_mgr)
+	if short_story_panel != null:
+		short_story_panel.setup(runtime_node, logical_w, logical_h, audio_mgr)
 	if save_load_panel != null:
 		save_load_panel.setup(runtime_node, audio_mgr)
 	if config_panel != null:
@@ -663,6 +711,31 @@ func setup(runtime_node: Node, logical_w: int = 1024, logical_h: int = 576, audi
 	if extra_panel != null:
 		extra_panel.setup(runtime_node, audio_mgr)
 	refresh_title_buttons()
+
+
+func _rebuild_intro_slides_from_profile() -> void:
+	_intro_slides.clear()
+	var assets_var: Variant = _profile_meta.get("splash_assets", PackedStringArray())
+	if assets_var is PackedStringArray and not (assets_var as PackedStringArray).is_empty():
+		var arr: PackedStringArray = assets_var
+		for i in range(arr.size()):
+			var aname := str(arr[i]).strip_edges()
+			if aname.is_empty():
+				continue
+			var hold := 1.4 if aname.begins_with("caution") else 1.1
+			var lbl := aname.to_upper()
+			if aname == "fwlogo" or aname == "logo":
+				lbl = "Frontwing"
+			elif aname == "10thlogo":
+				lbl = "Frontwing 10th Anniversary"
+			elif aname == "caution1":
+				lbl = "18+ Caution"
+			elif aname == "caution2":
+				lbl = "Caution"
+			_intro_slides.append({"asset": aname, "entry": 0, "hold_sec": hold, "label": lbl})
+	if _intro_slides.is_empty():
+		for s in DEFAULT_INTRO_SLIDES:
+			_intro_slides.append((s as Dictionary).duplicate())
 
 
 func refresh_title_buttons() -> void:
@@ -696,8 +769,16 @@ func _relayout_title_for_viewport() -> void:
 func _load_vfs_title_and_modal_assets() -> void:
 	if _runtime == null or not _runtime.has_method("load_ui_hg3_entry"):
 		return
-	for i in range(4):
-		var res: Dictionary = _runtime.call("load_ui_hg3_entry", "title", i)
+	for tr in _title_bg_layers:
+		tr.texture = null
+		tr.visible = false
+
+	# 按 Profile 动态顺序加载 title.hg3 图层（G1: [0,1,2,3,4,5]；G2: [3,4,5] 绝不误读 0..2）
+	var entries_var: Variant = _profile_meta.get("title_bg_entries", PackedInt32Array([0, 1, 2, 3, 4, 5]))
+	var entries: PackedInt32Array = entries_var if (entries_var is PackedInt32Array and not (entries_var as PackedInt32Array).is_empty()) else PackedInt32Array([0, 1, 2, 3, 4, 5])
+	for idx in range(mini(entries.size(), _title_bg_layers.size())):
+		var eid := int(entries[idx])
+		var res: Dictionary = _runtime.call("load_ui_hg3_entry", "title", eid)
 		if bool(res.get("ok", false)):
 			var tex: Texture2D = res.get("texture", null)
 			if tex != null:
@@ -705,33 +786,11 @@ func _load_vfs_title_and_modal_assets() -> void:
 				var ch := maxf(float(res.get("canvas_h", 576)), 1.0)
 				var sx := _logical_size.x / cw
 				var sy := _logical_size.y / ch
-				_title_bg_layers[i].texture = tex
-				_title_bg_layers[i].position = Vector2(float(res.get("offset_x", 0)) * sx, float(res.get("offset_y", 0)) * sy)
-				_title_bg_layers[i].size = Vector2(float(res.get("width", cw)) * sx, float(res.get("height", ch)) * sy)
-
-	var logo_res: Dictionary = _runtime.call("load_ui_hg3_entry", "title", 5)
-	if bool(logo_res.get("ok", false)):
-		var ltex: Texture2D = logo_res.get("texture", null)
-		if ltex != null:
-			var cw := maxf(float(logo_res.get("canvas_w", 1024)), 1.0)
-			var ch := maxf(float(logo_res.get("canvas_h", 576)), 1.0)
-			var sx := _logical_size.x / cw
-			var sy := _logical_size.y / ch
-			_title_logo.texture = ltex
-			_title_logo.position = Vector2(float(logo_res.get("offset_x", 148)) * sx, float(logo_res.get("offset_y", 21)) * sy)
-			_title_logo.size = Vector2(float(logo_res.get("width", 731)) * sx, float(logo_res.get("height", 324)) * sy)
-
-	var copy_res: Dictionary = _runtime.call("load_ui_hg3_entry", "title", 4)
-	if bool(copy_res.get("ok", false)):
-		var ctex: Texture2D = copy_res.get("texture", null)
-		if ctex != null:
-			var cw := maxf(float(copy_res.get("canvas_w", 1024)), 1.0)
-			var ch := maxf(float(copy_res.get("canvas_h", 576)), 1.0)
-			var sx := _logical_size.x / cw
-			var sy := _logical_size.y / ch
-			_title_copyright.texture = ctex
-			_title_copyright.position = Vector2(float(copy_res.get("offset_x", 751)) * sx, float(copy_res.get("offset_y", 555)) * sy)
-			_title_copyright.size = Vector2(float(copy_res.get("width", 261)) * sx, float(copy_res.get("height", 14)) * sy)
+				var layer_rect := _title_bg_layers[idx]
+				layer_rect.texture = tex
+				layer_rect.position = Vector2(float(res.get("offset_x", 0)) * sx, float(res.get("offset_y", 0)) * sy)
+				layer_rect.size = Vector2(float(res.get("width", cw)) * sx, float(res.get("height", ch)) * sy)
+				layer_rect.visible = true
 
 	var j_res: Dictionary = _runtime.call("load_ui_hg3_entry", "conf_jump", 1)
 	if bool(j_res.get("ok", false)):
@@ -740,13 +799,17 @@ func _load_vfs_title_and_modal_assets() -> void:
 			_jump_panel_tex.texture = jtex
 
 
-## 启动 Frontwing Logo -> 10th Anniversary -> 18 禁警示序列。
+## 启动 Profile 化启动图序列（G1: fwlogo -> 10thlogo -> caution1；G2: logo -> caution1 -> caution2）。
 func start_intro_sequence() -> void:
 	hide_title()
 	hide_jump_confirm()
+	if _intro_slides.is_empty():
+		_rebuild_intro_slides_from_profile()
 	_intro_root.visible = true
 	_intro_active = true
 	_intro_index = -1
+	if _audio_mgr != null and _audio_mgr.has_method("play_sysvoice_event"):
+		_audio_mgr.call("play_sysvoice_event", "logo")
 	_advance_intro_slide()
 
 
@@ -756,11 +819,11 @@ func _advance_intro_slide() -> void:
 		_intro_tween = null
 
 	_intro_index += 1
-	if _intro_index >= INTRO_SLIDES.size():
+	if _intro_index >= _intro_slides.size():
 		finish_intro_immediately()
 		return
 
-	var slide: Dictionary = INTRO_SLIDES[_intro_index]
+	var slide: Dictionary = _intro_slides[_intro_index]
 	var tex: Texture2D = null
 	if _runtime != null and _runtime.has_method("load_ui_hg3_entry"):
 		var res: Dictionary = _runtime.call("load_ui_hg3_entry", str(slide["asset"]), int(slide["entry"]))
@@ -841,6 +904,10 @@ func show_title() -> void:
 
 
 func close_all_meta_panels() -> void:
+	if scenario_select_panel != null and scenario_select_panel.visible:
+		scenario_select_panel.close_panel()
+	if short_story_panel != null and short_story_panel.visible:
+		short_story_panel.close_panel()
 	if save_load_panel != null and save_load_panel.visible:
 		save_load_panel.close_panel()
 	if config_panel != null and config_panel.visible:
@@ -987,6 +1054,14 @@ func show_toast(msg: String, duration_sec: float = 1.8) -> void:
 	_toast_tween.tween_callback(func() -> void: _toast_panel.visible = false)
 
 
+func hide_toast() -> void:
+	if _toast_tween != null and _toast_tween.is_valid():
+		_toast_tween.kill()
+	if _toast_panel != null:
+		_toast_panel.visible = false
+		_toast_panel.modulate.a = 0.0
+
+
 func is_any_blocking_modal_open() -> bool:
 	return (
 		is_byoa_guide_visible()
@@ -994,6 +1069,8 @@ func is_any_blocking_modal_open() -> bool:
 		or is_title_visible()
 		or is_jump_confirm_visible()
 		or is_generic_confirm_visible()
+		or (scenario_select_panel != null and scenario_select_panel.visible)
+		or (short_story_panel != null and short_story_panel.visible)
 		or (save_load_panel != null and save_load_panel.visible)
 		or (config_panel != null and config_panel.visible)
 		or (log_panel != null and log_panel.visible)
@@ -1003,7 +1080,9 @@ func is_any_blocking_modal_open() -> bool:
 
 func is_meta_panel_open() -> bool:
 	return (
-		(save_load_panel != null and save_load_panel.visible)
+		(scenario_select_panel != null and scenario_select_panel.visible)
+		or (short_story_panel != null and short_story_panel.visible)
+		or (save_load_panel != null and save_load_panel.visible)
 		or (config_panel != null and config_panel.visible)
 		or (log_panel != null and log_panel.visible)
 		or (extra_panel != null and extra_panel.visible)
@@ -1031,3 +1110,27 @@ func get_jump_button_global_rect(is_yes: bool) -> Rect2:
 
 func get_intro_slide_index() -> int:
 	return _intro_index
+
+
+func get_intro_slide_assets() -> PackedStringArray:
+	var out := PackedStringArray()
+	for s in _intro_slides:
+		out.append(str(s.get("asset", "")))
+	return out
+
+
+func get_title_loaded_layer_count() -> int:
+	var cnt := 0
+	for tr in _title_bg_layers:
+		if tr.visible and tr.texture != null:
+			cnt += 1
+	return cnt
+
+
+func _exit_tree() -> void:
+	for tr in _title_bg_layers:
+		tr.texture = null
+	if _intro_tex != null:
+		_intro_tex.texture = null
+	if _jump_panel_tex != null:
+		_jump_panel_tex.texture = null

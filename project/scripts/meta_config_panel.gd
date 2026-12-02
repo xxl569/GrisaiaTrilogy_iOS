@@ -18,9 +18,20 @@ signal title_requested
 signal game_end_requested
 
 const FONT_PATH := "res://assets/fonts/WenQuanYiMicroHei-CN.ttf"
-const MAX_SYSVOICE_CHARS := 8
-const MAX_CHAR_VOL_ROWS := 10
+const MAX_SYSVOICE_CHARS := 12
+const MAX_CHAR_VOL_ROWS := 12
 const VOLUME_STEPS := 10
+
+const G2_PROGRESS_SPECS := [
+	{"id": "yuj", "title": "任性之茧 (雄二过去篇)", "kind": "chapter", "var_idx": 710, "max_chapters": 15},
+	{"id": "yum", "title": "榊由美子 After",         "kind": "chapter", "var_idx": 711, "max_chapters": 5},
+	{"id": "ama", "title": "周防天音 After",         "kind": "chapter", "var_idx": 712, "max_chapters": 6},
+	{"id": "mic", "title": "松嶋满 After",           "kind": "chapter", "var_idx": 713, "max_chapters": 6},
+	{"id": "mak", "title": "入巢莳菜 After",         "kind": "chapter", "var_idx": 714, "max_chapters": 9},
+	{"id": "sac", "title": "小岭幸 After",           "kind": "chapter", "var_idx": 715, "max_chapters": 6},
+	{"id": "dav", "title": "戴夫教授的冲冲频道",     "kind": "dave_bits", "var_idx": 716, "max_count": 6},
+	{"id": "sss", "title": "短篇集 (Short Stories)", "kind": "ss_bits", "var_idx_lo": 717, "var_idx_hi": 718, "max_count": 33},
+]
 
 var _runtime: Node = null
 var _audio_mgr: Node = null
@@ -28,16 +39,18 @@ var _font: Font = null
 
 var _from_title: bool = false
 var _recollection_mode: bool = false
-var _active_page: String = "menu" # "menu" | "sound" | "text" | "dialog" | "shortcut" | "system"
+var _has_progress_tab: bool = false
+var _active_page: String = "menu" # "menu" | "sound" | "text" | "dialog" | "progress" | "system" | "shortcut"
 
 var _title_label: Label = null
 var _sub_label: Label = null
 var _nav_buttons: Dictionary = {} # page_id -> Button
 var _pages: Dictionary = {} # page_id -> Control
 
-# Menu 7 入口
+# Menu 入口
 var _menu_buttons: Dictionary = {} # id -> Button
 var _menu_return_extra_btn: Button = null
+var _menu_heading_lbl: Label = null
 
 # Sound 页控件
 var _left_vol_rows: Dictionary = {} # key -> {toggle: Button, bars: Array[Button], val_lbl: Label}
@@ -45,6 +58,10 @@ var _sysvoice_char_btns: Array[Dictionary] = [] # [{btn, icon, lbl, char_id, sam
 var _voice_skip_btn: Button = null
 var _movie_skip_btn: Button = null
 var _char_vol_rows: Array[Dictionary] = [] # [{row, toggle, name_lbl, slider, val_lbl, test_btn, char_id, sample_voice}]
+
+# Progress 页控件（第二部专属 $710..718，预建 8 张路线进度卡，0 add_child）
+var _progress_summary_lbl: Label = null
+var _progress_cards: Array[Dictionary] = [] # [{title_lbl, pct_lbl, detail_lbl, bar, badge_lbl}]
 
 # Text 页控件
 var _text_speed_slider: HSlider = null
@@ -200,9 +217,9 @@ func _build_ui() -> void:
 
 	var nav_bar := HBoxContainer.new()
 	nav_bar.name = "ConfigNavBar"
-	nav_bar.position = Vector2(288.0, 8.0)
-	nav_bar.size = Vector2(720.0, 32.0)
-	nav_bar.add_theme_constant_override("separation", 6)
+	nav_bar.position = Vector2(280.0, 8.0)
+	nav_bar.size = Vector2(732.0, 32.0)
+	nav_bar.add_theme_constant_override("separation", 5)
 	nav_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	top_bar.add_child(nav_bar)
 
@@ -211,13 +228,16 @@ func _build_ui() -> void:
 		{"id": "sound", "label": "Sound 音频"},
 		{"id": "text", "label": "Text 文字"},
 		{"id": "dialog", "label": "Dialog 确认"},
+		{"id": "progress", "label": "攻略进度"},
 		{"id": "system", "label": "System 触控"},
 		{"id": "shortcut", "label": "手势说明"},
 	]
 	for spec in nav_specs:
 		var pid: String = str(spec["id"])
-		var nb := _make_btn("NavBtn_%s" % pid, str(spec["label"]), 14)
-		nb.custom_minimum_size = Vector2(110.0, 32.0)
+		var nb := _make_btn("NavBtn_%s" % pid, str(spec["label"]), 13)
+		nb.custom_minimum_size = Vector2(96.0, 32.0)
+		if pid == "progress":
+			nb.visible = false
 		nb.gui_input.connect(_on_nav_btn_gui_input.bind(pid))
 		nav_bar.add_child(nb)
 		_nav_buttons[pid] = nb
@@ -234,6 +254,7 @@ func _build_ui() -> void:
 	_build_sound_page(body)
 	_build_text_page(body)
 	_build_dialog_page(body)
+	_build_progress_page(body)
 	_build_system_page(body)
 	_build_shortcut_page(body)
 
@@ -290,11 +311,11 @@ func _build_menu_page(parent: Control) -> void:
 	card.add_theme_stylebox_override("panel", sb)
 	page.add_child(card)
 
-	var heading := _make_label("快捷菜单（7 大入口）", 19, Color(1.0, 0.92, 0.68, 1.0))
-	heading.position = Vector2(24.0, 16.0)
-	heading.size = Vector2(552.0, 28.0)
-	heading.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	card.add_child(heading)
+	_menu_heading_lbl = _make_label("快捷菜单（7 大入口）", 19, Color(1.0, 0.92, 0.68, 1.0))
+	_menu_heading_lbl.position = Vector2(24.0, 16.0)
+	_menu_heading_lbl.size = Vector2(552.0, 28.0)
+	_menu_heading_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	card.add_child(_menu_heading_lbl)
 
 	var items := [
 		{"id": "save", "label": "Save / 存档", "col": 0, "row": 0},
@@ -304,29 +325,32 @@ func _build_menu_page(parent: Control) -> void:
 		{"id": "dialog", "label": "Dialog / 确认弹窗", "col": 0, "row": 2},
 		{"id": "shortcut", "label": "Shortcut / iOS 手势说明", "col": 1, "row": 2},
 		{"id": "system", "label": "System / 原生触控设置", "col": 0, "row": 3},
+		{"id": "progress", "label": "Progress / 攻略进度", "col": 1, "row": 3},
 	]
 	for item in items:
 		var mid: String = str(item["id"])
 		var btn := _make_btn("MenuEntry_%s" % mid, str(item["label"]), 16)
 		var col := int(item["col"])
 		var row := int(item["row"])
-		btn.position = Vector2(36.0 + float(col) * 274.0, 66.0 + float(row) * 66.0)
-		btn.size = Vector2(254.0, 50.0)
+		btn.position = Vector2(36.0 + float(col) * 274.0, 62.0 + float(row) * 62.0)
+		btn.size = Vector2(254.0, 48.0)
+		if mid == "progress":
+			btn.visible = false
 		btn.gui_input.connect(_on_menu_entry_gui_input.bind(mid))
 		card.add_child(btn)
 		_menu_buttons[mid] = btn
 
 	# 回想模式下醒目的「返回鉴赏」入口
 	_menu_return_extra_btn = _make_btn("MenuReturnExtraBtn", "返回鉴赏 (退出回想)", 16)
-	_menu_return_extra_btn.position = Vector2(310.0, 66.0 + 3.0 * 66.0)
-	_menu_return_extra_btn.size = Vector2(254.0, 50.0)
+	_menu_return_extra_btn.position = Vector2(173.0, 314.0)
+	_menu_return_extra_btn.size = Vector2(254.0, 44.0)
 	_style_btn(_menu_return_extra_btn, true)
 	_menu_return_extra_btn.visible = false
 	_menu_return_extra_btn.gui_input.connect(_on_menu_entry_gui_input.bind("return_extra"))
 	card.add_child(_menu_return_extra_btn)
 
 	var tip := _make_label("提示：剧情中点击右下角 Menu、按右键或 ESC 均可随时呼出此菜单", 13, Color(0.76, 0.82, 0.94, 0.88))
-	tip.position = Vector2(24.0, 350.0)
+	tip.position = Vector2(24.0, 366.0)
 	tip.size = Vector2(552.0, 26.0)
 	tip.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	card.add_child(tip)
@@ -368,23 +392,24 @@ func _build_sound_page(parent: Control) -> void:
 	for r_idx in range(ch_specs.size()):
 		var ck: String = str(ch_specs[r_idx]["key"])
 		var y := 44.0 + float(r_idx) * 44.0
-		var tbtn := _make_btn("SoundToggle_%s" % ck, "%s ON" % str(ch_specs[r_idx]["label"]), 13)
+		var tbtn := _make_btn("SoundToggle_%s" % ck, "%s ON" % str(ch_specs[r_idx]["label"]), 12 if ck == "sysvoice" else 13)
 		tbtn.position = Vector2(14.0, y)
-		tbtn.size = Vector2(112.0, 32.0)
+		tbtn.size = Vector2(120.0, 32.0)
+		tbtn.clip_text = true
 		tbtn.gui_input.connect(_on_left_sound_toggle.bind(ck))
 		left_panel.add_child(tbtn)
 
 		var bars: Array[Button] = []
 		for step in range(VOLUME_STEPS):
 			var b := _make_btn("SoundBar_%s_%d" % [ck, step], "", 10)
-			b.position = Vector2(134.0 + float(step) * 30.0, y + 3.0)
-			b.size = Vector2(26.0, 26.0)
+			b.position = Vector2(142.0 + float(step) * 29.0, y + 3.0)
+			b.size = Vector2(25.0, 26.0)
 			b.gui_input.connect(_on_left_sound_step.bind(ck, step + 1))
 			left_panel.add_child(b)
 			bars.append(b)
 
 		var vlbl := _make_label("100%", 13, Color(0.88, 0.94, 1.0, 1.0))
-		vlbl.position = Vector2(438.0, y + 6.0)
+		vlbl.position = Vector2(436.0, y + 6.0)
 		vlbl.size = Vector2(44.0, 22.0)
 		vlbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 		left_panel.add_child(vlbl)
@@ -459,27 +484,28 @@ func _build_sound_page(parent: Control) -> void:
 
 	for i in range(MAX_CHAR_VOL_ROWS):
 		var row_ctl := Control.new()
-		row_ctl.position = Vector2(12.0, 44.0 + float(i) * 48.0)
-		row_ctl.size = Vector2(460.0, 42.0)
+		row_ctl.position = Vector2(12.0, 40.0 + float(i) * 36.0)
+		row_ctl.size = Vector2(460.0, 34.0)
 		row_ctl.visible = false
 		row_ctl.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		right_panel.add_child(row_ctl)
 
-		var tbtn := _make_btn("CharVolToggle_%d" % i, "ON", 12)
-		tbtn.position = Vector2(0.0, 5.0)
-		tbtn.size = Vector2(46.0, 30.0)
+		var tbtn := _make_btn("CharVolToggle_%d" % i, "ON", 11)
+		tbtn.position = Vector2(0.0, 2.0)
+		tbtn.size = Vector2(44.0, 28.0)
 		tbtn.gui_input.connect(_on_char_toggle_gui_input.bind(i))
 		row_ctl.add_child(tbtn)
 
-		var nlbl := _make_label("", 14, Color(0.95, 0.97, 1.0, 1.0))
-		nlbl.position = Vector2(54.0, 10.0)
-		nlbl.size = Vector2(88.0, 22.0)
+		var nlbl := _make_label("", 13, Color(0.95, 0.97, 1.0, 1.0))
+		nlbl.position = Vector2(50.0, 6.0)
+		nlbl.size = Vector2(96.0, 22.0)
+		nlbl.clip_text = true
 		row_ctl.add_child(nlbl)
 
 		var slider := HSlider.new()
 		slider.name = "CharVolSlider_%d" % i
-		slider.position = Vector2(146.0, 12.0)
-		slider.size = Vector2(198.0, 20.0)
+		slider.position = Vector2(150.0, 8.0)
+		slider.size = Vector2(194.0, 18.0)
 		slider.min_value = 0.0
 		slider.max_value = 100.0
 		slider.step = 10.0
@@ -489,15 +515,15 @@ func _build_sound_page(parent: Control) -> void:
 		slider.value_changed.connect(_on_char_slider_changed.bind(i))
 		row_ctl.add_child(slider)
 
-		var vlbl := _make_label("100%", 13, Color(0.86, 0.92, 1.0, 1.0))
-		vlbl.position = Vector2(348.0, 10.0)
+		var vlbl := _make_label("100%", 12, Color(0.86, 0.92, 1.0, 1.0))
+		vlbl.position = Vector2(348.0, 6.0)
 		vlbl.size = Vector2(42.0, 22.0)
 		vlbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 		row_ctl.add_child(vlbl)
 
-		var test_btn := _make_btn("CharVolTest_%d" % i, "试听", 12)
-		test_btn.position = Vector2(396.0, 5.0)
-		test_btn.size = Vector2(60.0, 30.0)
+		var test_btn := _make_btn("CharVolTest_%d" % i, "试听", 11)
+		test_btn.position = Vector2(396.0, 2.0)
+		test_btn.size = Vector2(60.0, 28.0)
 		test_btn.gui_input.connect(_on_char_test_gui_input.bind(i))
 		row_ctl.add_child(test_btn)
 
@@ -686,6 +712,91 @@ func _build_dialog_page(parent: Control) -> void:
 		_dialog_checks[k] = cb
 
 
+func _build_progress_page(parent: Control) -> void:
+	var page := Control.new()
+	page.name = "Page_progress"
+	page.size = parent.size
+	page.visible = false
+	page.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	parent.add_child(page)
+	_pages["progress"] = page
+
+	_progress_summary_lbl = _make_label("攻略进度总览（$710 ~ $718 实时同步）", 17, Color(1.0, 0.92, 0.68, 1.0))
+	_progress_summary_lbl.position = Vector2(28.0, 12.0)
+	_progress_summary_lbl.size = Vector2(968.0, 26.0)
+	page.add_child(_progress_summary_lbl)
+
+	# 固定 2 列×4 行 = 8 张路线进度卡（运行期严格 0 add_child）
+	for i in range(G2_PROGRESS_SPECS.size()):
+		var spec: Dictionary = G2_PROGRESS_SPECS[i]
+		var col := i % 2
+		var row := int(i / 2)
+		var c := Panel.new()
+		c.name = "ProgressCard_%s" % str(spec["id"])
+		c.position = Vector2(28.0 + float(col) * 492.0, 48.0 + float(row) * 102.0)
+		c.size = Vector2(476.0, 90.0)
+		c.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var sb := StyleBoxFlat.new()
+		sb.bg_color = Color(0.09, 0.12, 0.19, 0.92)
+		sb.border_color = Color(0.55, 0.66, 0.86, 0.62)
+		sb.set_border_width_all(1)
+		sb.set_corner_radius_all(6)
+		c.add_theme_stylebox_override("panel", sb)
+		page.add_child(c)
+
+		var tlbl := _make_label(str(spec["title"]), 15, Color(0.98, 0.96, 0.88, 1.0))
+		tlbl.position = Vector2(14.0, 8.0)
+		tlbl.size = Vector2(310.0, 24.0)
+		c.add_child(tlbl)
+
+		var badge := _make_label("未开始", 12, Color(0.72, 0.80, 0.94, 0.92))
+		badge.position = Vector2(332.0, 8.0)
+		badge.size = Vector2(130.0, 22.0)
+		badge.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		c.add_child(badge)
+
+		var bar := ProgressBar.new()
+		bar.name = "ProgressBar_%s" % str(spec["id"])
+		bar.position = Vector2(14.0, 38.0)
+		bar.size = Vector2(374.0, 18.0)
+		bar.min_value = 0.0
+		bar.max_value = 100.0
+		bar.value = 0.0
+		bar.show_percentage = false
+		bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var bar_bg := StyleBoxFlat.new()
+		bar_bg.bg_color = Color(0.15, 0.21, 0.32, 0.96)
+		bar_bg.border_color = Color(0.46, 0.58, 0.78, 0.85)
+		bar_bg.set_border_width_all(1)
+		bar_bg.set_corner_radius_all(4)
+		var bar_fill := StyleBoxFlat.new()
+		bar_fill.bg_color = Color(0.26, 0.64, 0.96, 0.98)
+		bar_fill.set_corner_radius_all(3)
+		bar.add_theme_stylebox_override("background", bar_bg)
+		bar.add_theme_stylebox_override("fill", bar_fill)
+		c.add_child(bar)
+
+		var plbl := _make_label("0%", 14, Color(1.0, 0.92, 0.56, 1.0))
+		plbl.position = Vector2(396.0, 36.0)
+		plbl.size = Vector2(66.0, 22.0)
+		plbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		c.add_child(plbl)
+
+		var dlbl := _make_label("", 12, Color(0.76, 0.84, 0.96, 0.92))
+		dlbl.position = Vector2(14.0, 62.0)
+		dlbl.size = Vector2(448.0, 20.0)
+		c.add_child(dlbl)
+
+		_progress_cards.append({
+			"spec": spec,
+			"title_lbl": tlbl,
+			"badge_lbl": badge,
+			"bar": bar,
+			"pct_lbl": plbl,
+			"detail_lbl": dlbl,
+		})
+
+
 func _build_system_page(parent: Control) -> void:
 	var page := Control.new()
 	page.name = "Page_system"
@@ -787,6 +898,20 @@ func _build_shortcut_page(parent: Control) -> void:
 func setup(runtime_node: Node, audio_mgr: Node) -> void:
 	_runtime = runtime_node
 	_audio_mgr = audio_mgr
+	_has_progress_tab = false
+	if _runtime != null and _runtime.has_method("get_profile_metadata"):
+		var meta: Dictionary = _runtime.call("get_profile_metadata")
+		_has_progress_tab = bool(meta.get("has_progress_tab", false))
+	if _nav_buttons.has("progress"):
+		(_nav_buttons["progress"] as Button).visible = _has_progress_tab
+	if _menu_buttons.has("progress"):
+		(_menu_buttons["progress"] as Button).visible = _has_progress_tab
+	if _menu_heading_lbl != null:
+		_menu_heading_lbl.text = "快捷菜单（8 大入口）" if _has_progress_tab else "快捷菜单（7 大入口）"
+	# 根据显示导航数动态调整按钮宽（G1 6 键宽 110px，G2 7 键宽 96px）
+	var nav_w := 96.0 if _has_progress_tab else 110.0
+	for nb in _nav_buttons.values():
+		(nb as Button).custom_minimum_size = Vector2(nav_w, 32.0)
 	_populate_sound_profile()
 
 
@@ -795,14 +920,33 @@ func _populate_sound_profile() -> void:
 		return
 	var sp: Dictionary = _runtime.call("get_sound_profile")
 	var sv_chars: Array = sp.get("sysvoice_chars", [])
+	# 动态适配 System Voice 网格：G1(<=8人) 用 4 列×2 行，G2(9..10人) 用 5 列×2 行，icon_sz=32px 让 5 字名（如日下部麻子）单行不折行
+	var cols := 5 if sv_chars.size() > 8 else 4
+	var btn_w := 90.0 if cols == 5 else 110.0
+	var step_x := 94.0 if cols == 5 else 116.0
+	var icon_sz := 32.0 if cols == 5 else 50.0
 	for i in range(MAX_SYSVOICE_CHARS):
 		var slot: Dictionary = _sysvoice_char_btns[i]
 		var btn: Button = slot["btn"]
+		var icon: TextureRect = slot["icon"]
+		var lbl: Label = slot["lbl"]
 		if i < sv_chars.size() and sv_chars[i] is Dictionary:
 			var sc: Dictionary = sv_chars[i]
+			var col := i % cols
+			var row := int(i / cols)
+			btn.position = Vector2(12.0 + float(col) * step_x, 250.0 + float(row) * 66.0)
+			btn.size = Vector2(btn_w, 58.0)
+			icon.position = Vector2(2.0 if cols == 5 else 4.0, (58.0 - icon_sz) * 0.5)
+			icon.size = Vector2(icon_sz, icon_sz)
+			lbl.position = Vector2(icon_sz + 3.0, 10.0)
+			lbl.size = Vector2(maxf(btn_w - icon_sz - 5.0, 50.0), 38.0)
+			lbl.autowrap_mode = TextServer.AUTOWRAP_OFF if cols == 5 else TextServer.AUTOWRAP_ARBITRARY
+			lbl.clip_text = true
+			lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+			lbl.add_theme_font_size_override("font_size", 10 if cols == 5 else 12)
 			slot["char_id"] = int(sc.get("char_id", i))
 			slot["sample_voice"] = str(sc.get("sample_voice", ""))
-			(slot["lbl"] as Label).text = str(sc.get("display_name", "角色%d" % (i + 1)))
+			lbl.text = str(sc.get("display_name", "角色%d" % (i + 1)))
 			var hg3 := str(sc.get("avatar_hg3", "conf_snd"))
 			var eid_n := int(sc.get("avatar_entry_normal", 400 + i))
 			var eid_s := int(sc.get("avatar_entry_selected", 420 + i))
@@ -818,11 +962,14 @@ func _populate_sound_profile() -> void:
 			btn.visible = false
 
 	var cvols: Array = sp.get("char_volumes", [])
+	var row_step := 35.0 if cvols.size() > 9 else 46.0
+	var row_y0 := 38.0 if cvols.size() > 9 else 40.0
 	for i in range(MAX_CHAR_VOL_ROWS):
 		var r: Dictionary = _char_vol_rows[i]
 		var row_ctl: Control = r["row"]
 		if i < cvols.size() and cvols[i] is Dictionary:
 			var cv: Dictionary = cvols[i]
+			row_ctl.position = Vector2(12.0, row_y0 + float(i) * row_step)
 			r["char_id"] = int(cv.get("char_id", i))
 			r["sample_voice"] = str(cv.get("sample_voice", ""))
 			(r["name_lbl"] as Label).text = str(cv.get("display_name", "角色%d" % i))
@@ -865,6 +1012,8 @@ func switch_page(page_id: String) -> void:
 			_title_label.text = "TEXT / 文字与速度"
 		"dialog":
 			_title_label.text = "DIALOG / 确认弹窗"
+		"progress":
+			_title_label.text = "PROGRESS / 攻略进度"
 		"system":
 			_title_label.text = "SYSTEM / 原生触控设置"
 		"shortcut":
@@ -914,12 +1063,17 @@ func sync_from_runtime() -> void:
 			_style_btn(bars[si], en and (si < steps))
 		(row["val_lbl"] as Label).text = "%d%%" % (steps * 10)
 
-	# 7 位 System Voice 头像选中态
+	# System Voice 头像选中态与最新 sample_voice（确保 $1001 切换后戴夫试听实时更新）
+	var sp: Dictionary = _runtime.call("get_sound_profile")
+	var sv_chars: Array = sp.get("sysvoice_chars", [])
 	var cur_sv_id := int(prefs.get("sysvoice_char_id", 0))
-	for slot in _sysvoice_char_btns:
+	for i in range(_sysvoice_char_btns.size()):
+		var slot: Dictionary = _sysvoice_char_btns[i]
 		var btn: Button = slot["btn"]
 		if not btn.visible:
 			continue
+		if i < sv_chars.size() and sv_chars[i] is Dictionary:
+			slot["sample_voice"] = str((sv_chars[i] as Dictionary).get("sample_voice", slot["sample_voice"]))
 		var selected := (int(slot["char_id"]) == cur_sv_id)
 		_style_btn(btn, selected)
 		var icon: TextureRect = slot["icon"]
@@ -934,12 +1088,12 @@ func sync_from_runtime() -> void:
 	_movie_skip_btn.text = "MOVIE SKIP: %s（允许跳过）" % ("ON" if mskip else "OFF")
 	_style_btn(_movie_skip_btn, mskip)
 
-	# Sound 右侧 8 路角色音量
-	var sp: Dictionary = _runtime.call("get_sound_profile")
+	# Sound 右侧分角色独立音量与独立开关（G1: 8 路；G2: 11 路含 $760..770 与 $1001 戴夫试听同步）
 	var cvols: Array = sp.get("char_volumes", [])
 	for i in range(mini(cvols.size(), _char_vol_rows.size())):
 		var cv: Dictionary = cvols[i]
 		var r: Dictionary = _char_vol_rows[i]
+		r["sample_voice"] = str(cv.get("sample_voice", r["sample_voice"]))
 		var en := bool(cv.get("enabled", true))
 		var pct := int(round(float(cv.get("volume", 1.0)) * 100.0))
 		(r["toggle"] as Button).text = "ON" if en else "OFF"
@@ -986,7 +1140,95 @@ func sync_from_runtime() -> void:
 		else "当前遵循真实通关与游玩解锁进度（开启上方「鉴赏全解锁预览」可无损体验全部 Extra 内容）。"
 	)
 
+	if _has_progress_tab:
+		_sync_progress_page()
+
 	_syncing_ui = false
+
+
+func _count_bits(mask: int, bit_count: int) -> int:
+	var c := 0
+	for b in range(bit_count):
+		if (mask & (1 << b)) != 0:
+			c += 1
+	return c
+
+
+func _sync_progress_page() -> void:
+	if _runtime == null or not _runtime.has_method("get_global_vars_batch"):
+		return
+	var gvars: Dictionary = _runtime.call("get_global_vars_batch", PackedInt32Array([710, 711, 712, 713, 714, 715, 716, 717, 718]))
+	var total_pct_sum := 0.0
+	var cleared_routes := 0
+	for card in _progress_cards:
+		var spec: Dictionary = card["spec"]
+		var kind := str(spec["kind"])
+		var pct := 0.0
+		var detail := ""
+		var badge_txt := "未开始"
+		var badge_col := Color(0.68, 0.74, 0.86, 0.88)
+
+		if kind == "chapter":
+			var vidx := int(spec["var_idx"])
+			var raw := int(gvars.get(vidx, 0))
+			var max_ch := maxi(int(spec["max_chapters"]), 1)
+			if raw >= 100:
+				pct = 100.0
+				detail = "已完成全篇（$%d = %d）" % [vidx, raw]
+				badge_txt = "★ 已通关"
+				badge_col = Color(0.55, 1.0, 0.68, 1.0)
+				cleared_routes += 1
+			elif raw > 0:
+				var cur := clampi(raw, 0, max_ch)
+				pct = clampf(float(cur) * 100.0 / float(max_ch + 1), 1.0, 99.0)
+				detail = "当前章节进度：%d / %d（$%d = %d）" % [cur, max_ch, vidx, raw]
+				badge_txt = "攻略中"
+				badge_col = Color(1.0, 0.90, 0.48, 1.0)
+			else:
+				pct = 0.0
+				detail = "尚未开始（$%d = 0）" % vidx
+		elif kind == "dave_bits":
+			var vidx := int(spec["var_idx"])
+			var mask := int(gvars.get(vidx, 0))
+			var max_cnt := int(spec["max_count"])
+			var cnt := _count_bits(mask, max_cnt)
+			pct = float(cnt) * 100.0 / float(maxi(max_cnt, 1))
+			detail = "已通关频道：%d / %d（$%d = 0x%X）" % [cnt, max_cnt, vidx, mask]
+			if cnt >= max_cnt:
+				badge_txt = "★ 全制霸"
+				badge_col = Color(0.55, 1.0, 0.68, 1.0)
+				cleared_routes += 1
+			elif cnt > 0:
+				badge_txt = "进行中"
+				badge_col = Color(1.0, 0.90, 0.48, 1.0)
+		elif kind == "ss_bits":
+			var m717 := int(gvars.get(int(spec["var_idx_lo"]), 0))
+			var m718 := int(gvars.get(int(spec["var_idx_hi"]), 0))
+			var max_cnt := int(spec["max_count"])
+			var cnt := _count_bits(m717, 31) + _count_bits(m718, 2)
+			pct = float(cnt) * 100.0 / float(maxi(max_cnt, 1))
+			detail = "已读短篇：%d / %d（$717=0x%X, $718=0x%X）" % [cnt, max_cnt, m717, m718]
+			if cnt >= max_cnt:
+				badge_txt = "★ 全读破"
+				badge_col = Color(0.55, 1.0, 0.68, 1.0)
+				cleared_routes += 1
+			elif cnt > 0:
+				badge_txt = "阅读中"
+				badge_col = Color(1.0, 0.90, 0.48, 1.0)
+
+		total_pct_sum += pct
+		(card["bar"] as ProgressBar).value = pct
+		(card["pct_lbl"] as Label).text = "%d%%" % int(round(pct))
+		(card["detail_lbl"] as Label).text = detail
+		var blbl: Label = card["badge_lbl"]
+		blbl.text = badge_txt
+		blbl.add_theme_color_override("font_color", badge_col)
+
+	var avg_pct := int(round(total_pct_sum / float(maxi(_progress_cards.size(), 1))))
+	if _progress_summary_lbl != null:
+		_progress_summary_lbl.text = "攻略进度总览（总达成率 %d%%  |  已完成 %d / %d 路线）" % [
+			avg_pct, cleared_routes, _progress_cards.size()
+		]
 
 
 func _on_nav_btn_gui_input(event: InputEvent, pid: String) -> void:
@@ -998,6 +1240,8 @@ func _on_nav_btn_gui_input(event: InputEvent, pid: String) -> void:
 				"sound": _audio_mgr.call("play_sysvoice_event", "sound_tab")
 				"text": _audio_mgr.call("play_sysvoice_event", "text_tab")
 				"dialog": _audio_mgr.call("play_sysvoice_event", "dialog_tab")
+				"progress": _audio_mgr.call("play_sysvoice_event", "progress_tab")
+				"shortcut": _audio_mgr.call("play_sysvoice_event", "shortcut_tab")
 
 
 func _on_menu_entry_gui_input(event: InputEvent, mid: String) -> void:
@@ -1011,7 +1255,7 @@ func _on_menu_entry_gui_input(event: InputEvent, mid: String) -> void:
 		"load":
 			if not _recollection_mode:
 				open_load_requested.emit()
-		"sound", "text", "dialog", "shortcut", "system":
+		"sound", "text", "dialog", "progress", "shortcut", "system":
 			switch_page(mid)
 		"return_extra":
 			if _recollection_mode:
@@ -1178,15 +1422,47 @@ func _on_bottom_btn_gui_input(event: InputEvent, action: String) -> void:
 
 
 func get_debug_stats() -> Dictionary:
+	var vis_sv := 0
+	for s in _sysvoice_char_btns:
+		if (s["btn"] as Button).visible:
+			vis_sv += 1
+	var vis_cv := 0
+	for r in _char_vol_rows:
+		if (r["row"] as Control).visible:
+			vis_cv += 1
 	return {
 		"visible": visible,
 		"active_page": _active_page,
 		"recollection_mode": _recollection_mode,
+		"has_progress_tab": _has_progress_tab,
+		"visible_sysvoice_count": vis_sv,
+		"visible_char_vol_count": vis_cv,
+		"progress_summary": _progress_summary_lbl.text if _progress_summary_lbl != null else "",
 		"runtime_add_child_count": _runtime_add_child_count,
 	}
+
+
+func get_char_toggle_global_rect(row_idx: int) -> Rect2:
+	if row_idx >= 0 and row_idx < _char_vol_rows.size() and (_char_vol_rows[row_idx]["row"] as Control).visible:
+		return (_char_vol_rows[row_idx]["toggle"] as Control).get_global_rect()
+	return Rect2()
+
+
+func get_nav_btn_global_rect(page_id: String) -> Rect2:
+	if _nav_buttons.has(page_id) and (_nav_buttons[page_id] as Control).visible:
+		return (_nav_buttons[page_id] as Control).get_global_rect()
+	return Rect2()
 
 
 func get_sysvoice_btn_global_rect(idx: int) -> Rect2:
 	if idx >= 0 and idx < _sysvoice_char_btns.size():
 		return (_sysvoice_char_btns[idx]["btn"] as Control).get_global_rect()
 	return Rect2()
+
+
+func _exit_tree() -> void:
+	for slot in _sysvoice_char_btns:
+		if slot.has("icon") and slot["icon"] != null:
+			(slot["icon"] as TextureRect).texture = null
+		slot["tex_normal"] = null
+		slot["tex_selected"] = null

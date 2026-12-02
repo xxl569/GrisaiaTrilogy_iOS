@@ -1,11 +1,12 @@
 extends Control
 class_name MetaExtraPanel
-## Extra 四大鉴赏面板（运行期严格 0 add_child）：
-## 1. CG 鉴赏（cglist.dat 165 组 / 568 差分）：固定 4×3 = 12 格缩略图池，Rust CPU 侧缩至 208×117 后传入，翻页替换、关窗置空；
-##    点进全屏浏览复用单张全屏 TextureRect，切下张前立刻置空旧大纹理（超大 CG 不入 LRU），退回列表触发 purge_unused_textures()；
-## 2. BGM 鉴赏（41 曲）：固定 12 行分页列表，单播放器切歌即丢旧 AudioStreamOggVorbis；
-## 3. 影片鉴赏（13 条 .ogv）：固定 14 槽网格，100% 复用 ChoiceAndMovieLayer（purge -> play -> stream = null）；
-## 4. 场景回想（16 段 #900 沙箱）：按 5 位女主分页，记住当前页签/页码，退出回想精准恢复原页码与 Extra BGM。
+## Extra 多作品鉴赏面板（G1 4 页签 / G2 5 页签：CG / 剧情回想 / H 回想 / BGM / 影片；运行期严格 0 add_child）：
+## 1. CG 鉴赏（G1 165组 / G2 131组）：固定 4×3 = 12 格缩略图池，Rust CPU 侧缩至 208×117 后传入；全屏浏览单图复用；
+## 2. 剧情回想（G1 16段 / G2 86段）：动态分组 + 分页（固定 2×5 = 10 槽），优先渲染原盘/EVB 汉化贴图按钮；
+## 3. H 回想（G2 独立第 5 页签 19 段，G1 自动隐藏）：动态分组 + 分页（固定 4×2 = 8 格缩略图池），优先渲染 cg_thum_*；
+## 4. BGM 鉴赏（G1 41曲 / G2 63曲）：固定 2×6 = 12 槽分页，优先渲染 bgmsel2/bgmsel 原盘贴图按钮；
+## 5. 影片鉴赏（G1 13条 / G2 8条）：固定 14 槽网格，优先渲染 moviemode 原盘贴图按钮，复用 ChoiceAndMovieLayer；
+## 6. 严禁暴露 PC 桌面特典 export/*.zt；离页/关窗即刻置空全部贴图引用并触发 purge_unused_textures()。
 
 signal close_requested
 signal play_extra_movie_requested(movie_name: String)
@@ -15,18 +16,26 @@ const FONT_PATH := "res://assets/fonts/WenQuanYiMicroHei-CN.ttf"
 const CG_PER_PAGE := 12
 const BGM_PER_PAGE := 12
 const MOVIE_POOL_SIZE := 14
-const REC_POOL_SIZE := 8
-const HERO_GROUPS := ["由美子", "天音", "满", "莳菜", "幸"]
+const REC_HERO_POOL_SIZE := 10
+const REC_PER_PAGE := 10
+const HREC_HERO_POOL_SIZE := 8
+const HREC_PER_PAGE := 8
 
 var _runtime: Node = null
 var _audio_mgr: Node = null
 var _font: Font = null
 
 var _catalog: Dictionary = {}
-var _active_tab: String = "cg" # "cg" | "bgm" | "movie" | "recollection"
+var _has_hscene_tab: bool = false
+var _active_tab: String = "cg" # "cg" | "recollection" | "hscene" | "bgm" | "movie"
 var _cg_page: int = 0
 var _bgm_page: int = 0
+var _rec_hero_groups: Array[String] = []
 var _rec_hero_idx: int = 0
+var _rec_page: int = 0
+var _hrec_hero_groups: Array[String] = []
+var _hrec_hero_idx: int = 0
+var _hrec_page: int = 0
 
 var _tab_buttons: Dictionary = {}
 var _pages: Dictionary = {}
@@ -44,17 +53,25 @@ var _cg_full_variant_idx: int = 0
 var _cg_full_group_base: String = ""
 var _cg_viewed_count: int = 0
 
-# BGM 41 曲固定 12 行池
+# BGM 固定 12 槽池（支持原盘/EVB 贴图按钮三态 + 文本回退）
 var _bgm_rows: Array[Dictionary] = []
 var _bgm_page_label: Label = null
 var _bgm_now_label: Label = null
 
-# 影片 13 条固定网格池
+# 影片固定 14 槽池（支持 moviemode 贴图按钮 + 文本回退）
+var _movie_header_label: Label = null
 var _movie_cards: Array[Dictionary] = []
 
-# 场景回想固定池
+# 剧情回想动态分组 + 10 槽分页池
 var _rec_hero_btns: Array[Button] = []
+var _rec_page_label: Label = null
 var _rec_cards: Array[Dictionary] = []
+
+# H 回想动态分组 + 8 格缩略图分页池（第二部专属）
+var _hrec_hero_btns: Array[Button] = []
+var _hrec_page_label: Label = null
+var _hrec_cards: Array[Dictionary] = []
+
 var _runtime_add_child_count: int = 0
 
 
@@ -71,6 +88,9 @@ func _ready() -> void:
 func _on_blocker_gui_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		var mb: InputEventMouseButton = event
+		if mb.device == InputEvent.DEVICE_ID_EMULATION:
+			get_viewport().set_input_as_handled()
+			return
 		if mb.pressed and mb.button_index == MOUSE_BUTTON_RIGHT:
 			get_viewport().set_input_as_handled()
 			close_requested.emit()
@@ -133,6 +153,22 @@ func _make_label(txt: String, font_sz: int = 14, col: Color = Color(0.94, 0.96, 
 	return lbl
 
 
+func _attach_btn_visual(btn: Button) -> TextureRect:
+	var tr := TextureRect.new()
+	tr.name = "BtnVisualTex"
+	tr.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	tr.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	tr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	tr.visible = false
+	btn.add_child(tr)
+	tr.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	tr.offset_left = 4.0
+	tr.offset_top = 3.0
+	tr.offset_right = -4.0
+	tr.offset_bottom = -3.0
+	return tr
+
+
 func _build_ui() -> void:
 	var bg := ColorRect.new()
 	bg.color = Color(0.04, 0.05, 0.09, 0.95)
@@ -140,7 +176,7 @@ func _build_ui() -> void:
 	add_child(bg)
 	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
-	# 顶栏：4 大鉴赏页签 + 返回标题
+	# 顶栏：最多 5 大鉴赏页签（CG / 剧情回想 / H 回想 / BGM / 影片）+ 返回标题
 	var top := ColorRect.new()
 	top.position = Vector2(0.0, 0.0)
 	top.size = Vector2(1024.0, 48.0)
@@ -150,26 +186,29 @@ func _build_ui() -> void:
 
 	var title := _make_label("EXTRA / 鉴赏模式", 20, Color(1.0, 0.94, 0.76, 1.0))
 	title.position = Vector2(18.0, 10.0)
-	title.size = Vector2(210.0, 28.0)
+	title.size = Vector2(204.0, 28.0)
 	top.add_child(title)
 
 	var tabs_box := HBoxContainer.new()
-	tabs_box.position = Vector2(236.0, 8.0)
-	tabs_box.size = Vector2(600.0, 32.0)
-	tabs_box.add_theme_constant_override("separation", 8)
+	tabs_box.position = Vector2(226.0, 8.0)
+	tabs_box.size = Vector2(648.0, 32.0)
+	tabs_box.add_theme_constant_override("separation", 6)
 	tabs_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	top.add_child(tabs_box)
 
 	var tab_defs := [
 		{"id": "cg", "label": "CG 鉴赏"},
+		{"id": "recollection", "label": "剧情回想"},
+		{"id": "hscene", "label": "H 回想"},
 		{"id": "bgm", "label": "BGM 鉴赏"},
 		{"id": "movie", "label": "影片鉴赏"},
-		{"id": "recollection", "label": "场景回想"},
 	]
 	for td in tab_defs:
 		var tid: String = str(td["id"])
-		var tb := _make_btn("ExtraTab_%s" % tid, str(td["label"]), 15)
-		tb.custom_minimum_size = Vector2(132.0, 32.0)
+		var tb := _make_btn("ExtraTab_%s" % tid, str(td["label"]), 14)
+		tb.custom_minimum_size = Vector2(122.0, 32.0)
+		if tid == "hscene":
+			tb.visible = false
 		tb.gui_input.connect(_on_tab_gui_input.bind(tid))
 		tabs_box.add_child(tb)
 		_tab_buttons[tid] = tb
@@ -188,9 +227,10 @@ func _build_ui() -> void:
 	add_child(body)
 
 	_build_cg_page(body)
+	_build_recollection_page(body)
+	_build_hscene_page(body)
 	_build_bgm_page(body)
 	_build_movie_page(body)
-	_build_recollection_page(body)
 
 	# 底状态栏
 	var bot := ColorRect.new()
@@ -245,7 +285,6 @@ func _build_cg_page(parent: Control) -> void:
 	parent.add_child(page)
 	_pages["cg"] = page
 
-	# 顶部翻页条
 	var prev_btn := _make_btn("CgPrevPageBtn", "◀ 上一页", 14)
 	prev_btn.position = Vector2(24.0, 10.0)
 	prev_btn.size = Vector2(116.0, 32.0)
@@ -264,7 +303,6 @@ func _build_cg_page(parent: Control) -> void:
 	next_btn.gui_input.connect(_on_cg_page_step.bind(1))
 	page.add_child(next_btn)
 
-	# 固定 4×3 = 12 格缩略图池（每格 228×134，缩略图 208×117）
 	for i in range(CG_PER_PAGE):
 		var col := i % 4
 		var row := int(i / 4)
@@ -350,7 +388,7 @@ func _build_bgm_page(parent: Control) -> void:
 	next_btn.gui_input.connect(_on_bgm_page_step.bind(1))
 	page.add_child(next_btn)
 
-	# 固定 2×6 = 12 曲槽位复用
+	# 固定 2×6 = 12 曲槽位复用（内嵌原盘贴图容器，优先展示 bgmsel2/bgmsel 贴图）
 	for i in range(BGM_PER_PAGE):
 		var col := int(i / 6)
 		var row := i % 6
@@ -358,9 +396,24 @@ func _build_bgm_page(parent: Control) -> void:
 		btn.position = Vector2(28.0 + float(col) * 492.0, 60.0 + float(row) * 68.0)
 		btn.size = Vector2(476.0, 56.0)
 		btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		btn.mouse_entered.connect(_on_bgm_row_hover.bind(i, true))
+		btn.mouse_exited.connect(_on_bgm_row_hover.bind(i, false))
 		btn.gui_input.connect(_on_bgm_row_gui_input.bind(i))
+		var vis := _attach_btn_visual(btn)
 		page.add_child(btn)
-		_bgm_rows.append({"btn": btn, "asset": "", "title": "", "unlocked": false})
+		_bgm_rows.append({
+			"btn": btn,
+			"visual": vis,
+			"asset": "",
+			"title": "",
+			"unlocked": false,
+			"playing": false,
+			"hovered": false,
+			"has_tex": false,
+			"tex_n": null,
+			"tex_h": null,
+			"tex_a": null,
+		})
 
 
 func _build_movie_page(parent: Control) -> void:
@@ -372,10 +425,10 @@ func _build_movie_page(parent: Control) -> void:
 	parent.add_child(page)
 	_pages["movie"] = page
 
-	var h := _make_label("影片鉴赏（13 条 .ogv，起播前强制清理未引用纹理，播完即刻释放解码器）", 15, Color(1.0, 0.94, 0.78, 1.0))
-	h.position = Vector2(28.0, 14.0)
-	h.size = Vector2(968.0, 26.0)
-	page.add_child(h)
+	_movie_header_label = _make_label("影片鉴赏（起播前强制清理未引用纹理，播完即刻释放解码器）", 15, Color(1.0, 0.94, 0.78, 1.0))
+	_movie_header_label.position = Vector2(28.0, 14.0)
+	_movie_header_label.size = Vector2(968.0, 26.0)
+	page.add_child(_movie_header_label)
 
 	for i in range(MOVIE_POOL_SIZE):
 		var col := i % 3
@@ -384,9 +437,32 @@ func _build_movie_page(parent: Control) -> void:
 		btn.position = Vector2(28.0 + float(col) * 328.0, 52.0 + float(row) * 84.0)
 		btn.size = Vector2(312.0, 70.0)
 		btn.visible = false
+		btn.mouse_entered.connect(_on_movie_hover.bind(i, true))
+		btn.mouse_exited.connect(_on_movie_hover.bind(i, false))
 		btn.gui_input.connect(_on_movie_card_gui_input.bind(i))
+		var vis := _attach_btn_visual(btn)
+		var badge := _make_label("", 11, Color(0.76, 0.94, 1.0, 0.95))
+		badge.position = Vector2(204.0, 48.0)
+		badge.size = Vector2(102.0, 18.0)
+		badge.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		badge.add_theme_color_override("font_outline_color", Color(0.03, 0.04, 0.08, 0.95))
+		badge.add_theme_constant_override("outline_size", 2)
+		badge.visible = false
+		btn.add_child(badge)
 		page.add_child(btn)
-		_movie_cards.append({"btn": btn, "asset": "", "unlocked": false, "has_ogv": false})
+		_movie_cards.append({
+			"btn": btn,
+			"visual": vis,
+			"badge": badge,
+			"asset": "",
+			"unlocked": false,
+			"has_ogv": false,
+			"hovered": false,
+			"has_tex": false,
+			"tex_n": null,
+			"tex_h": null,
+			"tex_l": null,
+		})
 
 
 func _build_recollection_page(parent: Control) -> void:
@@ -398,54 +474,203 @@ func _build_recollection_page(parent: Control) -> void:
 	parent.add_child(page)
 	_pages["recollection"] = page
 
-	var h := _make_label("场景回想（#900 独立沙箱：双层硬锁存读档，播完或点菜单「返回鉴赏」原子清理回本页）", 14, Color(1.0, 0.92, 0.72, 1.0))
-	h.position = Vector2(28.0, 12.0)
-	h.size = Vector2(968.0, 24.0)
-	page.add_child(h)
-
-	# 5 位女主角分页按钮
+	# 顶部动态分组按钮栏（支持 G1 5 女主与 G2 8 组：雄二/由美子/天音/满/莳菜/幸/戴夫/短篇）
 	var hbox := HBoxContainer.new()
-	hbox.position = Vector2(28.0, 46.0)
-	hbox.size = Vector2(968.0, 36.0)
-	hbox.add_theme_constant_override("separation", 10)
+	hbox.position = Vector2(24.0, 10.0)
+	hbox.size = Vector2(976.0, 34.0)
+	hbox.add_theme_constant_override("separation", 6)
 	hbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	page.add_child(hbox)
 
-	for i in range(HERO_GROUPS.size()):
-		var hb := _make_btn("RecHeroBtn_%d" % i, HERO_GROUPS[i], 15)
-		hb.custom_minimum_size = Vector2(146.0, 34.0)
+	for i in range(REC_HERO_POOL_SIZE):
+		var hb := _make_btn("RecHeroBtn_%d" % i, "", 13)
+		hb.custom_minimum_size = Vector2(98.0, 32.0)
+		hb.visible = false
 		hb.gui_input.connect(_on_rec_hero_gui_input.bind(i))
 		hbox.add_child(hb)
 		_rec_hero_btns.append(hb)
 
-	for i in range(REC_POOL_SIZE):
+	# 分页栏（支持 15 段雄二 / 33 段短篇轻松翻页）
+	var prev_btn := _make_btn("RecPrevPageBtn", "◀ 上一页", 13)
+	prev_btn.position = Vector2(24.0, 52.0)
+	prev_btn.size = Vector2(106.0, 30.0)
+	prev_btn.gui_input.connect(_on_rec_page_step.bind(-1))
+	page.add_child(prev_btn)
+
+	_rec_page_label = _make_label("剧情回想（独立沙箱硬锁存读档）", 14, Color(1.0, 0.92, 0.72, 1.0))
+	_rec_page_label.position = Vector2(140.0, 56.0)
+	_rec_page_label.size = Vector2(744.0, 22.0)
+	_rec_page_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	page.add_child(_rec_page_label)
+
+	var next_btn := _make_btn("RecNextPageBtn", "下一页 ▶", 13)
+	next_btn.position = Vector2(894.0, 52.0)
+	next_btn.size = Vector2(106.0, 30.0)
+	next_btn.gui_input.connect(_on_rec_page_step.bind(1))
+	page.add_child(next_btn)
+
+	# 固定 2×5 = 10 槽回想按钮池（优先渲染 EVB 汉化 scnselbtn01..06 / dave_select / ss_title 贴图）
+	for i in range(REC_PER_PAGE):
 		var col := i % 2
 		var row := int(i / 2)
-		var btn := _make_btn("RecSceneBtn_%d" % i, "", 16)
-		btn.position = Vector2(28.0 + float(col) * 492.0, 100.0 + float(row) * 90.0)
-		btn.size = Vector2(476.0, 76.0)
+		var btn := _make_btn("RecSceneBtn_%d" % i, "", 15)
+		btn.position = Vector2(24.0 + float(col) * 496.0, 92.0 + float(row) * 76.0)
+		btn.size = Vector2(480.0, 66.0)
 		btn.visible = false
+		btn.mouse_entered.connect(_on_rec_card_hover.bind(i, true))
+		btn.mouse_exited.connect(_on_rec_card_hover.bind(i, false))
 		btn.gui_input.connect(_on_rec_card_gui_input.bind(i))
+		var vis := _attach_btn_visual(btn)
 		page.add_child(btn)
-		_rec_cards.append({"btn": btn, "script_name": "", "kaisou_id": 11, "unlocked": false})
+		_rec_cards.append({
+			"btn": btn,
+			"visual": vis,
+			"script_name": "",
+			"kaisou_id": 11,
+			"unlocked": false,
+			"hovered": false,
+			"has_tex": false,
+			"tex_n": null,
+			"tex_h": null,
+		})
+
+
+func _build_hscene_page(parent: Control) -> void:
+	var page := Control.new()
+	page.name = "ExtraPage_hscene"
+	page.size = parent.size
+	page.visible = false
+	page.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	parent.add_child(page)
+	_pages["hscene"] = page
+
+	var hbox := HBoxContainer.new()
+	hbox.position = Vector2(24.0, 10.0)
+	hbox.size = Vector2(976.0, 34.0)
+	hbox.add_theme_constant_override("separation", 6)
+	hbox.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	page.add_child(hbox)
+
+	for i in range(HREC_HERO_POOL_SIZE):
+		var hb := _make_btn("HRecHeroBtn_%d" % i, "", 13)
+		hb.custom_minimum_size = Vector2(108.0, 32.0)
+		hb.visible = false
+		hb.gui_input.connect(_on_hrec_hero_gui_input.bind(i))
+		hbox.add_child(hb)
+		_hrec_hero_btns.append(hb)
+
+	var prev_btn := _make_btn("HRecPrevPageBtn", "◀ 上一页", 13)
+	prev_btn.position = Vector2(24.0, 52.0)
+	prev_btn.size = Vector2(106.0, 30.0)
+	prev_btn.gui_input.connect(_on_hrec_page_step.bind(-1))
+	page.add_child(prev_btn)
+
+	_hrec_page_label = _make_label("H 回想（#540 独立沙箱：播完自动返回本页）", 14, Color(1.0, 0.88, 0.82, 1.0))
+	_hrec_page_label.position = Vector2(140.0, 56.0)
+	_hrec_page_label.size = Vector2(744.0, 22.0)
+	_hrec_page_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	page.add_child(_hrec_page_label)
+
+	var next_btn := _make_btn("HRecNextPageBtn", "下一页 ▶", 13)
+	next_btn.position = Vector2(894.0, 52.0)
+	next_btn.size = Vector2(106.0, 30.0)
+	next_btn.gui_input.connect(_on_hrec_page_step.bind(1))
+	page.add_child(next_btn)
+
+	# 固定 4×2 = 8 格缩略图卡片池（优先渲染 cg_thum_* 原盘缩略图）
+	for i in range(HREC_PER_PAGE):
+		var col := i % 4
+		var row := int(i / 4)
+		var card := Panel.new()
+		card.name = "HRecCard_%d" % i
+		card.position = Vector2(24.0 + float(col) * 248.0, 96.0 + float(row) * 188.0)
+		card.size = Vector2(232.0, 174.0)
+		card.visible = false
+		card.mouse_filter = Control.MOUSE_FILTER_STOP
+		var sb := StyleBoxFlat.new()
+		sb.bg_color = Color(0.10, 0.12, 0.19, 0.94)
+		sb.border_color = Color(0.68, 0.62, 0.82, 0.68)
+		sb.set_border_width_all(1)
+		sb.set_corner_radius_all(6)
+		card.add_theme_stylebox_override("panel", sb)
+		card.gui_input.connect(_on_hrec_card_gui_input.bind(i))
+		page.add_child(card)
+
+		var tr := TextureRect.new()
+		tr.position = Vector2(10.0, 8.0)
+		tr.size = Vector2(212.0, 126.0)
+		tr.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		tr.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		tr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		card.add_child(tr)
+
+		var lock_lbl := _make_label("🔒 未解锁", 14, Color(0.56, 0.60, 0.72, 0.90))
+		lock_lbl.position = Vector2(10.0, 8.0)
+		lock_lbl.size = Vector2(212.0, 126.0)
+		lock_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		lock_lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		card.add_child(lock_lbl)
+
+		var cap := _make_label("", 12, Color(0.96, 0.94, 0.88, 0.98))
+		cap.position = Vector2(8.0, 140.0)
+		cap.size = Vector2(216.0, 28.0)
+		cap.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		cap.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		cap.clip_text = true
+		card.add_child(cap)
+
+		_hrec_cards.append({
+			"panel": card,
+			"tex": tr,
+			"lock": lock_lbl,
+			"cap": cap,
+			"script_name": "",
+			"kaisou_id": 100,
+			"unlocked": false,
+		})
 
 
 func setup(runtime_node: Node, audio_mgr: Node) -> void:
 	_runtime = runtime_node
 	_audio_mgr = audio_mgr
+	_has_hscene_tab = false
+	if _runtime != null and _runtime.has_method("get_profile_metadata"):
+		var meta: Dictionary = _runtime.call("get_profile_metadata")
+		_has_hscene_tab = bool(meta.get("has_hscene_tab", false))
+	_sync_top_tab_layout()
+
+
+func _sync_top_tab_layout() -> void:
+	if _tab_buttons.has("hscene"):
+		(_tab_buttons["hscene"] as Button).visible = _has_hscene_tab
+	if _tab_buttons.has("recollection"):
+		(_tab_buttons["recollection"] as Button).text = "剧情回想" if _has_hscene_tab else "场景回想"
+	var w := 122.0 if _has_hscene_tab else 140.0
+	for tb in _tab_buttons.values():
+		(tb as Button).custom_minimum_size = Vector2(w, 32.0)
 
 
 func open_panel(initial_tab: String = "", preserve_state: bool = false) -> void:
 	if _runtime == null:
 		return
 	_catalog = _runtime.call("get_extra_catalog")
+	_has_hscene_tab = bool(_catalog.get("has_hscene_tab", _has_hscene_tab))
+	_sync_top_tab_layout()
+	_rebuild_dynamic_hero_groups()
+
 	if not preserve_state:
 		_cg_page = 0
 		_bgm_page = 0
 		_rec_hero_idx = 0
+		_rec_page = 0
+		_hrec_hero_idx = 0
+		_hrec_page = 0
 		_active_tab = initial_tab if not initial_tab.is_empty() else "cg"
 	elif not initial_tab.is_empty():
 		_active_tab = initial_tab
+
+	if _active_tab == "hscene" and not _has_hscene_tab:
+		_active_tab = "recollection"
 
 	visible = true
 	_cg_full_overlay.visible = false
@@ -455,10 +680,47 @@ func open_panel(initial_tab: String = "", preserve_state: bool = false) -> void:
 	switch_tab(_active_tab)
 
 
+func _rebuild_dynamic_hero_groups() -> void:
+	_rec_hero_groups.clear()
+	var seen_rec := {}
+	for rc in _catalog.get("recollections", []):
+		if rc is Dictionary:
+			var g := str(rc.get("hero_group", "")).strip_edges()
+			if not g.is_empty() and not seen_rec.has(g):
+				seen_rec[g] = true
+				_rec_hero_groups.append(g)
+	if _rec_hero_groups.is_empty():
+		_rec_hero_groups = ["由美子", "天音", "满", "莳菜", "幸"]
+	var rec_btn_w := 112.0 if _rec_hero_groups.size() <= 7 else 92.0
+	for i in range(_rec_hero_btns.size()):
+		if i < _rec_hero_groups.size():
+			_rec_hero_btns[i].text = _rec_hero_groups[i]
+			_rec_hero_btns[i].custom_minimum_size = Vector2(rec_btn_w, 32.0)
+			_rec_hero_btns[i].visible = true
+		else:
+			_rec_hero_btns[i].visible = false
+
+	_hrec_hero_groups.clear()
+	var seen_h := {}
+	for hc in _catalog.get("h_recollections", []):
+		if hc is Dictionary:
+			var hg := str(hc.get("hero_group", "")).strip_edges()
+			if not hg.is_empty() and not seen_h.has(hg):
+				seen_h[hg] = true
+				_hrec_hero_groups.append(hg)
+	for i in range(_hrec_hero_btns.size()):
+		if i < _hrec_hero_groups.size():
+			_hrec_hero_btns[i].text = _hrec_hero_groups[i]
+			_hrec_hero_btns[i].custom_minimum_size = Vector2(114.0, 32.0)
+			_hrec_hero_btns[i].visible = true
+		else:
+			_hrec_hero_btns[i].visible = false
+
+
 func close_panel() -> void:
 	visible = false
 	_close_cg_fullscreen(false)
-	release_all_cg_textures()
+	release_all_page_textures()
 	if _runtime != null and _runtime.has_method("purge_unused_textures"):
 		_runtime.call("purge_unused_textures")
 
@@ -470,12 +732,36 @@ func release_all_cg_textures() -> void:
 		_cg_full_tex.texture = null
 
 
+func release_all_page_textures() -> void:
+	release_all_cg_textures()
+	for r in _bgm_rows:
+		(r["visual"] as TextureRect).texture = null
+		(r["visual"] as TextureRect).visible = false
+		r["tex_n"] = null
+		r["tex_h"] = null
+		r["tex_a"] = null
+		r["has_tex"] = false
+	for m in _movie_cards:
+		(m["visual"] as TextureRect).texture = null
+		(m["visual"] as TextureRect).visible = false
+		m["tex_n"] = null
+		m["tex_h"] = null
+		m["tex_l"] = null
+		m["has_tex"] = false
+	for rc in _rec_cards:
+		(rc["visual"] as TextureRect).texture = null
+		(rc["visual"] as TextureRect).visible = false
+		rc["tex_n"] = null
+		rc["tex_h"] = null
+		rc["has_tex"] = false
+	for hc in _hrec_cards:
+		(hc["tex"] as TextureRect).texture = null
+
+
 func switch_tab(tab_id: String) -> void:
-	if not _pages.has(tab_id):
+	if not _pages.has(tab_id) or (tab_id == "hscene" and not _has_hscene_tab):
 		tab_id = "cg"
-	# 离开 CG 页立刻清空 12 格缩略图纹理释放显存
-	if _active_tab == "cg" and tab_id != "cg":
-		release_all_cg_textures()
+	release_all_page_textures()
 	_active_tab = tab_id
 	for tid in _pages.keys():
 		(_pages[tid] as Control).visible = (tid == tab_id)
@@ -484,12 +770,14 @@ func switch_tab(tab_id: String) -> void:
 	match tab_id:
 		"cg":
 			_refresh_cg_page()
+		"recollection":
+			_refresh_recollection_page()
+		"hscene":
+			_refresh_hscene_page()
 		"bgm":
 			_refresh_bgm_page()
 		"movie":
 			_refresh_movie_page()
-		"recollection":
-			_refresh_recollection_page()
 
 
 func _update_status_bar() -> void:
@@ -498,11 +786,26 @@ func _update_status_bar() -> void:
 	var bgms: Array = _catalog.get("bgm_tracks", [])
 	var movies: Array = _catalog.get("movies", [])
 	var recs: Array = _catalog.get("recollections", [])
+	var hrecs: Array = _catalog.get("h_recollections", [])
 	var preview := bool(_catalog.get("preview_unlock_all", false))
 	var mode_tag := "【鉴赏全解锁预览已开启（不修改真实进度）】" if preview else "【真实进度模式】"
-	_status_label.text = "%s  CG: %d组/%d差分 | BGM: %d曲 | 影片: %d条 | 回想: %d段" % [
-		mode_tag, cg_groups.size(), cg_vars, bgms.size(), movies.size(), recs.size()
-	]
+	if _has_hscene_tab:
+		_status_label.text = "%s  CG: %d组/%d差分 | 剧情回想: %d段 | H回想: %d段 | BGM: %d曲 | 影片: %d条" % [
+			mode_tag, cg_groups.size(), cg_vars, recs.size(), hrecs.size(), bgms.size(), movies.size()
+		]
+	else:
+		_status_label.text = "%s  CG: %d组/%d差分 | BGM: %d曲 | 影片: %d条 | 回想: %d段" % [
+			mode_tag, cg_groups.size(), cg_vars, bgms.size(), movies.size(), recs.size()
+		]
+
+
+func _load_ui_tex(asset_name: String, entry_id: int) -> Texture2D:
+	if _runtime == null or asset_name.is_empty() or entry_id < 0 or not _runtime.has_method("load_ui_hg3_entry"):
+		return null
+	var res: Dictionary = _runtime.call("load_ui_hg3_entry", asset_name, entry_id)
+	if bool(res.get("ok", false)):
+		return res.get("texture", null)
+	return null
 
 
 func _refresh_cg_page() -> void:
@@ -532,7 +835,6 @@ func _refresh_cg_page() -> void:
 			c["unlocked"] = unlocked
 			cap.text = "#%03d %s (%d差分)" % [gidx + 1, base_name, vars.size()]
 			if unlocked and _runtime != null:
-				# Rust CPU 侧当场缩至 <=208×117 并释放原尺寸 RGBA，绝不入 LRU
 				var tex: Texture2D = _runtime.call("load_cg_thumbnail_texture", base_name, 208, 117)
 				if tex == null and vars.size() > 0:
 					tex = _runtime.call("load_cg_thumbnail_texture", str(vars[0]), 208, 117)
@@ -581,7 +883,6 @@ func open_cg_group_fullscreen(group_idx: int) -> bool:
 func _display_current_cg_variant() -> bool:
 	if _runtime == null or _cg_full_variant_idx < 0 or _cg_full_variant_idx >= _cg_full_variants.size():
 		return false
-	# 切下张前先释放旧大纹理，绝不双份大 CG 驻留显存
 	_cg_full_tex.texture = null
 	var vname := str(_cg_full_variants[_cg_full_variant_idx])
 	var res: Dictionary = _runtime.call("load_cg_fullscreen_texture", vname)
@@ -631,29 +932,96 @@ func _refresh_bgm_page() -> void:
 	for i in range(BGM_PER_PAGE):
 		var r: Dictionary = _bgm_rows[i]
 		var btn: Button = r["btn"]
+		var vis: TextureRect = r["visual"]
+		r["hovered"] = false
+		r["tex_n"] = null
+		r["tex_h"] = null
+		r["tex_a"] = null
+		r["has_tex"] = false
+		vis.texture = null
+		vis.visible = false
+
 		var tidx := start + i
 		if tidx < tracks.size() and tracks[tidx] is Dictionary:
 			var tr: Dictionary = tracks[tidx]
 			var asset := str(tr.get("asset_name", ""))
 			var title := str(tr.get("title", asset))
 			var unlocked := bool(tr.get("unlocked", false))
+			var playing := (asset == cur_bgm)
 			r["asset"] = asset
 			r["title"] = title
 			r["unlocked"] = unlocked
+			r["playing"] = playing
 			btn.visible = true
 			btn.disabled = not unlocked
-			var playing := (asset == cur_bgm)
-			btn.text = ("  ♪ %s" % title) if unlocked else ("  🔒 ??? (%s)" % asset)
 			_style_btn(btn, playing)
+
+			# 实测 EVB 不含 bgmsel2/bgmsel 汉化贴图（image.int 原图为不透明灰底日文），BGM 列表统一使用原生深蓝高亮文本按钮；
+			# scnsel/dave_select/ss_title/cg_thum/moviemode 仍保留 EVB 汉化 PNG 贴图渲染。
+			var hg3_asset := str(tr.get("btn_hg3_asset", "")).to_lower()
+			var allow_bgm_tex := unlocked and not hg3_asset.is_empty() and hg3_asset != "bgmsel" and hg3_asset != "bgmsel2"
+			if allow_bgm_tex:
+				var tn := _load_ui_tex(hg3_asset, int(tr.get("btn_entry_normal", -1)))
+				var th := _load_ui_tex(hg3_asset, int(tr.get("btn_entry_hover", -1)))
+				var ta := _load_ui_tex(hg3_asset, int(tr.get("btn_entry_active", -1)))
+				if tn != null:
+					r["tex_n"] = tn
+					r["tex_h"] = th if th != null else tn
+					r["tex_a"] = ta if ta != null else r["tex_h"]
+					r["has_tex"] = true
+
+			if bool(r["has_tex"]):
+				btn.text = ""
+				vis.visible = true
+				_update_bgm_row_visual(i)
+			else:
+				if unlocked:
+					btn.text = ("  ▶ %s  [播放中]" % title) if playing else ("  ♪ %s" % title)
+				else:
+					btn.text = "  🔒 ??? (%s)" % asset
 		else:
 			btn.visible = false
 
 
+func _on_bgm_row_hover(idx: int, hovered: bool) -> void:
+	if idx < 0 or idx >= _bgm_rows.size():
+		return
+	_bgm_rows[idx]["hovered"] = hovered
+	_update_bgm_row_visual(idx)
+
+
+func _update_bgm_row_visual(idx: int) -> void:
+	var r: Dictionary = _bgm_rows[idx]
+	if not bool(r["has_tex"]):
+		return
+	var vis: TextureRect = r["visual"]
+	if bool(r["playing"]):
+		vis.texture = r["tex_a"]
+	elif bool(r["hovered"]):
+		vis.texture = r["tex_h"]
+	else:
+		vis.texture = r["tex_n"]
+
+
 func _refresh_movie_page() -> void:
 	var movies: Array = _catalog.get("movies", [])
+	if _movie_header_label != null:
+		_movie_header_label.text = "影片鉴赏（共 %d 条 .ogv，起播前强制清理未引用纹理，播完即刻释放解码器）" % movies.size()
+
 	for i in range(MOVIE_POOL_SIZE):
 		var c: Dictionary = _movie_cards[i]
 		var btn: Button = c["btn"]
+		var vis: TextureRect = c["visual"]
+		var badge: Label = c["badge"]
+		c["hovered"] = false
+		c["tex_n"] = null
+		c["tex_h"] = null
+		c["tex_l"] = null
+		c["has_tex"] = false
+		vis.texture = null
+		vis.visible = false
+		badge.visible = false
+
 		if i < movies.size() and movies[i] is Dictionary:
 			var mv: Dictionary = movies[i]
 			var asset := str(mv.get("asset_name", ""))
@@ -665,39 +1033,189 @@ func _refresh_movie_page() -> void:
 			c["has_ogv"] = has_ogv
 			btn.visible = true
 			btn.disabled = not unlocked
-			if unlocked:
-				btn.text = "%02d. %s\n[%s]" % [i + 1, title, "可播放 .ogv" if has_ogv else "缺少 .ogv"]
+
+			var hg3_asset := str(mv.get("btn_hg3_asset", ""))
+			if not hg3_asset.is_empty():
+				var tn := _load_ui_tex(hg3_asset, int(mv.get("btn_entry_normal", -1)))
+				var th := _load_ui_tex(hg3_asset, int(mv.get("btn_entry_hover", -1)))
+				var tl := _load_ui_tex(hg3_asset, int(mv.get("btn_entry_locked", -1)))
+				if (unlocked and tn != null) or ((not unlocked) and tl != null):
+					c["tex_n"] = tn
+					c["tex_h"] = th if th != null else tn
+					c["tex_l"] = tl if tl != null else tn
+					c["has_tex"] = true
+
+			if bool(c["has_tex"]):
+				btn.text = ""
+				vis.visible = true
+				badge.visible = unlocked
+				badge.text = "[.ogv 就绪]" if has_ogv else "[待转码 .ogv]"
+				_update_movie_visual(i)
 			else:
-				btn.text = "%02d. ???（未解锁）" % (i + 1)
+				if unlocked:
+					btn.text = "%02d. %s\n[%s]" % [i + 1, title, "可播放 .ogv" if has_ogv else "缺少 .ogv"]
+				else:
+					btn.text = "%02d. ???（未解锁）" % (i + 1)
 		else:
 			btn.visible = false
 
 
-func _refresh_recollection_page() -> void:
-	for i in range(_rec_hero_btns.size()):
-		_style_btn(_rec_hero_btns[i], i == _rec_hero_idx)
+func _on_movie_hover(idx: int, hovered: bool) -> void:
+	if idx < 0 or idx >= _movie_cards.size():
+		return
+	_movie_cards[idx]["hovered"] = hovered
+	_update_movie_visual(idx)
 
-	var target_hero: String = str(HERO_GROUPS[clampi(_rec_hero_idx, 0, HERO_GROUPS.size() - 1)])
+
+func _update_movie_visual(idx: int) -> void:
+	var c: Dictionary = _movie_cards[idx]
+	if not bool(c["has_tex"]):
+		return
+	var vis: TextureRect = c["visual"]
+	if not bool(c["unlocked"]):
+		vis.texture = c["tex_l"]
+	elif bool(c["hovered"]):
+		vis.texture = c["tex_h"]
+	else:
+		vis.texture = c["tex_n"]
+
+
+func _get_filtered_recollections() -> Array:
+	var target_hero := _rec_hero_groups[clampi(_rec_hero_idx, 0, maxi(_rec_hero_groups.size() - 1, 0))]
 	var all_recs: Array = _catalog.get("recollections", [])
 	var filtered: Array = []
 	for rc in all_recs:
 		if rc is Dictionary and str(rc.get("hero_group", "")) == target_hero:
 			filtered.append(rc)
+	return filtered
 
-	for i in range(REC_POOL_SIZE):
+
+func _refresh_recollection_page() -> void:
+	_rec_hero_idx = clampi(_rec_hero_idx, 0, maxi(_rec_hero_groups.size() - 1, 0))
+	for i in range(_rec_hero_groups.size()):
+		if i < _rec_hero_btns.size():
+			_style_btn(_rec_hero_btns[i], i == _rec_hero_idx)
+
+	var filtered := _get_filtered_recollections()
+	var total_pages := maxi(1, int(ceil(float(filtered.size()) / float(REC_PER_PAGE))))
+	_rec_page = clampi(_rec_page, 0, total_pages - 1)
+	var hero_name := _rec_hero_groups[_rec_hero_idx] if not _rec_hero_groups.is_empty() else ""
+	_rec_page_label.text = "%s — 第 %d / %d 页（本组 %d 段，独立沙箱硬锁存读档）" % [
+		hero_name, _rec_page + 1, total_pages, filtered.size()
+	]
+
+	var start := _rec_page * REC_PER_PAGE
+	for i in range(REC_PER_PAGE):
 		var c: Dictionary = _rec_cards[i]
 		var btn: Button = c["btn"]
-		if i < filtered.size():
-			var rc: Dictionary = filtered[i]
+		var vis: TextureRect = c["visual"]
+		c["hovered"] = false
+		c["tex_n"] = null
+		c["tex_h"] = null
+		c["has_tex"] = false
+		vis.texture = null
+		vis.visible = false
+
+		var ridx := start + i
+		if ridx < filtered.size():
+			var rc: Dictionary = filtered[ridx]
 			var unlocked := bool(rc.get("unlocked", false))
 			c["script_name"] = str(rc.get("script_name", ""))
 			c["kaisou_id"] = int(rc.get("kaisou_id", 11))
 			c["unlocked"] = unlocked
 			btn.visible = true
 			btn.disabled = not unlocked
-			btn.text = ("%s\n脚本: %s  (#900=%d)" % [str(rc.get("title", "")), str(c["script_name"]), int(c["kaisou_id"])]) if unlocked else "🔒 未解锁回想"
+
+			# 优先渲染原盘/EVB 汉化贴图按钮（scnselbtn01..06 / dave_select / ss_title）
+			var hg3_asset := str(rc.get("btn_hg3_asset", ""))
+			if unlocked and not hg3_asset.is_empty():
+				var tn := _load_ui_tex(hg3_asset, int(rc.get("btn_entry_normal", -1)))
+				var th := _load_ui_tex(hg3_asset, int(rc.get("btn_entry_hover", -1)))
+				if tn != null:
+					c["tex_n"] = tn
+					c["tex_h"] = th if th != null else tn
+					c["has_tex"] = true
+
+			if bool(c["has_tex"]):
+				btn.text = ""
+				vis.texture = c["tex_n"]
+				vis.visible = true
+			else:
+				btn.text = ("%s\n脚本: %s  (kaisou=%d)" % [str(rc.get("title", "")), str(c["script_name"]), int(c["kaisou_id"])]) if unlocked else "🔒 未解锁回想"
 		else:
 			btn.visible = false
+
+
+func _on_rec_card_hover(idx: int, hovered: bool) -> void:
+	if idx < 0 or idx >= _rec_cards.size():
+		return
+	var c: Dictionary = _rec_cards[idx]
+	c["hovered"] = hovered
+	if bool(c["has_tex"]):
+		(c["visual"] as TextureRect).texture = c["tex_h"] if hovered else c["tex_n"]
+
+
+func _get_filtered_h_recollections() -> Array:
+	if _hrec_hero_groups.is_empty():
+		return []
+	var target_hero := _hrec_hero_groups[clampi(_hrec_hero_idx, 0, _hrec_hero_groups.size() - 1)]
+	var all_hrecs: Array = _catalog.get("h_recollections", [])
+	var filtered: Array = []
+	for hc in all_hrecs:
+		if hc is Dictionary and str(hc.get("hero_group", "")) == target_hero:
+			filtered.append(hc)
+	return filtered
+
+
+func _refresh_hscene_page() -> void:
+	if _hrec_hero_groups.is_empty():
+		for hc in _hrec_cards:
+			(hc["panel"] as Panel).visible = false
+		return
+	_hrec_hero_idx = clampi(_hrec_hero_idx, 0, _hrec_hero_groups.size() - 1)
+	for i in range(_hrec_hero_groups.size()):
+		if i < _hrec_hero_btns.size():
+			_style_btn(_hrec_hero_btns[i], i == _hrec_hero_idx)
+
+	var filtered := _get_filtered_h_recollections()
+	var total_pages := maxi(1, int(ceil(float(filtered.size()) / float(HREC_PER_PAGE))))
+	_hrec_page = clampi(_hrec_page, 0, total_pages - 1)
+	var hero_name := _hrec_hero_groups[_hrec_hero_idx]
+	_hrec_page_label.text = "H 回想 · %s — 第 %d / %d 页（本组 %d 段，#540 独立沙箱）" % [
+		hero_name, _hrec_page + 1, total_pages, filtered.size()
+	]
+
+	var start := _hrec_page * HREC_PER_PAGE
+	for i in range(HREC_PER_PAGE):
+		var c: Dictionary = _hrec_cards[i]
+		var panel: Panel = c["panel"]
+		var tr: TextureRect = c["tex"]
+		var lock_lbl: Label = c["lock"]
+		var cap: Label = c["cap"]
+		tr.texture = null
+
+		var hidx := start + i
+		if hidx < filtered.size():
+			var hc: Dictionary = filtered[hidx]
+			var unlocked := bool(hc.get("unlocked", false))
+			c["script_name"] = str(hc.get("script_name", ""))
+			c["kaisou_id"] = int(hc.get("kaisou_id", 100))
+			c["unlocked"] = unlocked
+			panel.visible = true
+			if unlocked:
+				var hg3_asset := str(hc.get("btn_hg3_asset", ""))
+				var tn := _load_ui_tex(hg3_asset, int(hc.get("btn_entry_normal", 0)))
+				tr.texture = tn
+				lock_lbl.visible = (tn == null)
+				lock_lbl.text = str(c["script_name"]) if tn == null else ""
+				cap.text = str(hc.get("title", c["script_name"]))
+			else:
+				lock_lbl.visible = true
+				lock_lbl.text = "🔒 未解锁"
+				cap.text = "未解锁 H 回想"
+		else:
+			panel.visible = false
+			c["unlocked"] = false
 
 
 func _on_tab_gui_input(event: InputEvent, tid: String) -> void:
@@ -796,7 +1314,17 @@ func _on_movie_card_gui_input(event: InputEvent, idx: int) -> void:
 func _on_rec_hero_gui_input(event: InputEvent, idx: int) -> void:
 	if _is_left_or_touch_press(event):
 		get_viewport().set_input_as_handled()
-		_rec_hero_idx = clampi(idx, 0, HERO_GROUPS.size() - 1)
+		_rec_hero_idx = clampi(idx, 0, maxi(_rec_hero_groups.size() - 1, 0))
+		_rec_page = 0
+		_refresh_recollection_page()
+
+
+func _on_rec_page_step(event: InputEvent, delta_p: int) -> void:
+	if _is_left_or_touch_press(event):
+		get_viewport().set_input_as_handled()
+		var filtered := _get_filtered_recollections()
+		var total_pages := maxi(1, int(ceil(float(filtered.size()) / float(REC_PER_PAGE))))
+		_rec_page = posmod(_rec_page + delta_p, total_pages)
 		_refresh_recollection_page()
 
 
@@ -807,6 +1335,30 @@ func _on_rec_card_gui_input(event: InputEvent, idx: int) -> void:
 			start_recollection_requested.emit(str(_rec_cards[idx]["script_name"]), int(_rec_cards[idx]["kaisou_id"]))
 
 
+func _on_hrec_hero_gui_input(event: InputEvent, idx: int) -> void:
+	if _is_left_or_touch_press(event):
+		get_viewport().set_input_as_handled()
+		_hrec_hero_idx = clampi(idx, 0, maxi(_hrec_hero_groups.size() - 1, 0))
+		_hrec_page = 0
+		_refresh_hscene_page()
+
+
+func _on_hrec_page_step(event: InputEvent, delta_p: int) -> void:
+	if _is_left_or_touch_press(event):
+		get_viewport().set_input_as_handled()
+		var filtered := _get_filtered_h_recollections()
+		var total_pages := maxi(1, int(ceil(float(filtered.size()) / float(HREC_PER_PAGE))))
+		_hrec_page = posmod(_hrec_page + delta_p, total_pages)
+		_refresh_hscene_page()
+
+
+func _on_hrec_card_gui_input(event: InputEvent, idx: int) -> void:
+	if _is_left_or_touch_press(event):
+		get_viewport().set_input_as_handled()
+		if idx >= 0 and idx < _hrec_cards.size() and bool(_hrec_cards[idx]["unlocked"]):
+			start_recollection_requested.emit(str(_hrec_cards[idx]["script_name"]), int(_hrec_cards[idx]["kaisou_id"]))
+
+
 func is_cg_fullscreen_active() -> bool:
 	return _cg_full_active
 
@@ -815,19 +1367,50 @@ func close_cg_fullscreen() -> void:
 	_close_cg_fullscreen(true)
 
 
+func get_tab_global_rect(tab_id: String) -> Rect2:
+	if _tab_buttons.has(tab_id) and (_tab_buttons[tab_id] as Control).visible:
+		return (_tab_buttons[tab_id] as Control).get_global_rect()
+	return Rect2()
+
+
 func get_debug_stats() -> Dictionary:
 	var live_thumbs := 0
 	for c in _cg_cards:
 		if (c["tex"] as TextureRect).texture != null:
 			live_thumbs += 1
+	var bgm_tex_cnt := 0
+	for r in _bgm_rows:
+		if bool(r["has_tex"]):
+			bgm_tex_cnt += 1
+	var rec_tex_cnt := 0
+	for rc in _rec_cards:
+		if bool(rc["has_tex"]):
+			rec_tex_cnt += 1
+	var hrec_tex_cnt := 0
+	for hc in _hrec_cards:
+		if (hc["tex"] as TextureRect).texture != null:
+			hrec_tex_cnt += 1
+	var movie_tex_cnt := 0
+	for mc in _movie_cards:
+		if bool(mc["has_tex"]):
+			movie_tex_cnt += 1
 	return {
 		"visible": visible,
+		"has_hscene_tab": _has_hscene_tab,
 		"active_tab": _active_tab,
 		"cg_page": _cg_page,
 		"bgm_page": _bgm_page,
 		"rec_hero_idx": _rec_hero_idx,
+		"rec_page": _rec_page,
+		"rec_hero_count": _rec_hero_groups.size(),
+		"hrec_hero_idx": _hrec_hero_idx,
+		"hrec_hero_count": _hrec_hero_groups.size(),
 		"cg_pool_size": _cg_cards.size(),
 		"live_cg_thumbs": live_thumbs,
+		"bgm_textured_buttons": bgm_tex_cnt,
+		"rec_textured_buttons": rec_tex_cnt,
+		"hrec_textured_cards": hrec_tex_cnt,
+		"movie_textured_buttons": movie_tex_cnt,
 		"cg_full_active": _cg_full_active,
 		"cg_full_tex_alive": _cg_full_tex != null and _cg_full_tex.texture != null,
 		"cg_viewed_count": _cg_viewed_count,
@@ -836,4 +1419,4 @@ func get_debug_stats() -> Dictionary:
 
 
 func _exit_tree() -> void:
-	release_all_cg_textures()
+	release_all_page_textures()

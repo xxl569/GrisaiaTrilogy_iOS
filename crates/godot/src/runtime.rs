@@ -697,7 +697,7 @@ impl Cs2Runtime {
         .unwrap_or(false)
     }
 
-    /// 返回 Profile 驱动的 Sound 配置元数据（7 位 System Voice 角色表 + 8 路核心角色 `#670..=695` 音量表）。
+    /// 返回 Profile 驱动的 Sound 配置元数据（G1: 7 位 System Voice + 8 路角色音量；G2: 10 位 + 11 路含 `$760..770` 开关与 `$1001` 戴夫双语音）。
     #[func]
     pub fn get_sound_profile(&self) -> Dictionary {
         catch_unwind(AssertUnwindSafe(|| {
@@ -705,16 +705,17 @@ impl Cs2Runtime {
             let Some(ref core) = self.core else {
                 return d;
             };
+            let gvars = &core.vm.global_state.global_vars;
             let mut sv_arr = Array::<Dictionary>::new();
             for sc in core.profile.sysvoice_chars {
                 let mut item = Dictionary::new();
                 item.set("char_id", sc.char_id as i64);
                 item.set("display_name", sc.display_name);
-                item.set("voice_prefix", sc.voice_prefix);
+                item.set("voice_prefix", sc.effective_prefix(gvars));
                 item.set("avatar_hg3", sc.avatar_hg3_asset);
                 item.set("avatar_entry_normal", sc.avatar_entry_normal as i64);
                 item.set("avatar_entry_selected", sc.avatar_entry_selected as i64);
-                item.set("sample_voice", sc.sample_voice);
+                item.set("sample_voice", sc.effective_sample_voice(gvars));
                 sv_arr.push(&item);
             }
             d.set("sysvoice_chars", sv_arr.to_variant());
@@ -741,7 +742,11 @@ impl Cs2Runtime {
                 item.set("char_id", cv.char_id as i64);
                 item.set("display_name", cv.display_name);
                 item.set("global_var_idx", cv.global_var_idx as i64);
-                item.set("sample_voice", cv.sample_voice);
+                item.set(
+                    "enable_global_var_idx",
+                    cv.enable_global_var_idx.map(|v| v as i64).unwrap_or(-1),
+                );
+                item.set("sample_voice", cv.effective_sample_voice(gvars));
                 item.set("volume", vol as f64);
                 item.set("enabled", enabled);
                 cv_arr.push(&item);
@@ -752,7 +757,7 @@ impl Cs2Runtime {
         .unwrap_or_default()
     }
 
-    /// 解析当前 System Voice 角色在指定语义事件下的精确 `se.int` 文件名（系统语音关闭时返回空串）。
+    /// 解析当前 System Voice 角色在指定语义事件下的精确 `se.int` 文件名（系统语音关闭时返回空串，自动响应 `$1001` 戴夫双语音）。
     #[func]
     pub fn resolve_sysvoice_asset(&self, event_id: GString) -> GString {
         let ev = event_id.to_string();
@@ -764,10 +769,139 @@ impl Cs2Runtime {
                 return GString::new();
             }
             let cid = core.vm.global_state.prefs.sysvoice_char_id;
-            match core.profile.resolve_sysvoice_asset(cid, &ev) {
+            match core.profile.resolve_sysvoice_asset_with_vars(
+                cid,
+                &ev,
+                &core.vm.global_state.global_vars,
+            ) {
                 Some(name) => GString::from(name.as_str()),
                 None => GString::new(),
             }
+        }))
+        .unwrap_or_default()
+    }
+
+    /// 返回当前已初始化作品的完整静态 Profile 元数据（供表现层零硬编码渲染启动图、标题图层、标题曲、存档页数与新增界面开关）。
+    #[func]
+    pub fn get_profile_metadata(&self) -> Dictionary {
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut d = Dictionary::new();
+            let Some(ref core) = self.core else {
+                return d;
+            };
+            let p = &core.profile;
+            d.set("game_id", p.game_id.as_str());
+            d.set("screen_width", p.screen_width as i64);
+            d.set("screen_height", p.screen_height as i64);
+            d.set("title_bgm", p.title_bgm);
+            d.set("default_start_script", p.default_start_script);
+            d.set("save_normal_pages", p.save_normal_pages as i64);
+            d.set("slots_per_page", p.slots_per_page as i64);
+            d.set("save_total_tabs", (p.save_normal_pages + 2) as i64);
+            d.set("has_scenario_select", p.has_scenario_select);
+            d.set("has_short_stories", p.has_short_stories);
+            d.set("has_hscene_tab", p.has_hscene_tab);
+            d.set("has_progress_tab", p.has_progress_tab);
+            d.set("short_story_count", p.short_stories.len() as i64);
+            d.set("recollection_count", p.recollections.len() as i64);
+            d.set("h_recollection_count", p.h_recollections.len() as i64);
+            d.set("bgm_count", p.bgm_tracks.len() as i64);
+            d.set("movie_count", p.movies.len() as i64);
+
+            let mut splash = PackedStringArray::new();
+            for &s in p.splash_assets {
+                splash.push(&GString::from(s));
+            }
+            d.set("splash_assets", splash.to_variant());
+
+            let mut title_entries = PackedInt32Array::new();
+            for &eid in p.title_bg_entries {
+                title_entries.push(eid);
+            }
+            d.set("title_bg_entries", title_entries.to_variant());
+            d
+        }))
+        .unwrap_or_default()
+    }
+
+    /// 返回当前作品的短篇集完整目录（第二部 33 篇，含解锁状态、已读标记与 `ss_title` 汉化贴图 Entry 映射）。
+    #[func]
+    pub fn get_short_stories(&self) -> Array<Dictionary> {
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut arr = Array::<Dictionary>::new();
+            let Some(ref core) = self.core else {
+                return arr;
+            };
+            let gs = &core.vm.global_state;
+            for ss in core.profile.short_stories {
+                let mut item = Dictionary::new();
+                item.set("id", ss.id as i64);
+                item.set("script_name", ss.script_name);
+                item.set("title", ss.title);
+                item.set("unlocked", gs.is_short_story_unlocked(ss));
+                item.set("is_read", gs.is_short_story_read(ss));
+                item.set("read_global_var", ss.read_global_var as i64);
+                item.set("read_bit", ss.read_bit as i64);
+                item.set("btn_hg3_asset", ss.btn_hg3_asset);
+                item.set("btn_entry_normal", ss.btn_entry_normal as i64);
+                item.set("btn_entry_hover", ss.btn_entry_hover as i64);
+                item.set("btn_entry_read", ss.btn_entry_read as i64);
+                item.set("btn_entry_locked", ss.btn_entry_locked as i64);
+                arr.push(&item);
+            }
+            arr
+        }))
+        .unwrap_or_default()
+    }
+
+    /// 读取持久全局整型变量（如 `$1001`、`$710..718`、`$716`、`$525`；未设置返回 `0`）。
+    #[func]
+    pub fn get_global_var(&self, var_idx: i64) -> i64 {
+        catch_unwind(AssertUnwindSafe(|| {
+            if var_idx < 0 {
+                return 0;
+            }
+            self.core
+                .as_ref()
+                .map(|c| c.vm.get_global_var(var_idx as usize) as i64)
+                .unwrap_or(0)
+        }))
+        .unwrap_or(0)
+    }
+
+    /// 写入持久全局整型变量并立即原子保存 `global_state.json`（仅允许写入 Profile 持久号段 `512..=1023`）。
+    #[func]
+    pub fn set_global_var(&mut self, var_idx: i64, value: i64) -> bool {
+        catch_unwind(AssertUnwindSafe(|| {
+            if var_idx < 0 {
+                return false;
+            }
+            let Some(ref mut core) = self.core else {
+                return false;
+            };
+            if !core.vm.set_global_var(var_idx as usize, value as i32) {
+                return false;
+            }
+            core.save_mgr.save_global_state(&core.vm.global_state).is_ok()
+        }))
+        .unwrap_or(false)
+    }
+
+    /// 批量读取多个持久全局整型变量（减少跨 FFI 调用次数，供攻略进度页一次拉取 `$710..718`）。
+    #[func]
+    pub fn get_global_vars_batch(&self, var_indices: PackedInt32Array) -> Dictionary {
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut d = Dictionary::new();
+            let Some(ref core) = self.core else {
+                return d;
+            };
+            for &raw_idx in var_indices.as_slice() {
+                if raw_idx >= 0 {
+                    let v = core.vm.get_global_var(raw_idx as usize) as i64;
+                    d.set(raw_idx as i64, v);
+                }
+            }
+            d
         }))
         .unwrap_or_default()
     }
@@ -805,6 +939,11 @@ impl Cs2Runtime {
             d.set("skip_mode", core.vm.is_skip_mode());
             d.set("auto_mode", core.vm.is_auto_mode());
             d.set("novel_mode", core.vm.is_novel_mode());
+            let wmode = core.vm.window_mode();
+            d.set("window_mode", wmode.as_str());
+            d.set("is_meswnd02", core.vm.is_meswnd02());
+            d.set("game_id", core.profile.game_id.as_str());
+            d.set("title_bgm", core.profile.title_bgm);
             d.set("rollback_len", core.vm.rollback_len() as i64);
             let has_ql = core
                 .save_mgr
@@ -1567,7 +1706,7 @@ impl Cs2Runtime {
             d.set("cg_groups", cg_arr.to_variant());
             d.set("cg_total_variants", total_variants);
 
-            // 2. BGM 曲目（41 曲）
+            // 2. BGM 曲目（G1: 41 曲；G2: 63 曲含 `bgmsel2`/`bgmsel` 贴图按钮）
             let mut bgm_arr = Array::<Dictionary>::new();
             for (idx, tr) in core.profile.bgm_tracks.iter().enumerate() {
                 let mut bd = Dictionary::new();
@@ -1576,11 +1715,15 @@ impl Cs2Runtime {
                 bd.set("asset_name", tr.asset_name);
                 bd.set("title", tr.title);
                 bd.set("unlocked", gs.is_bgm_track_unlocked(tr));
+                bd.set("btn_hg3_asset", tr.btn_hg3_asset);
+                bd.set("btn_entry_normal", tr.btn_entry_normal as i64);
+                bd.set("btn_entry_hover", tr.btn_entry_hover as i64);
+                bd.set("btn_entry_active", tr.btn_entry_active as i64);
                 bgm_arr.push(&bd);
             }
             d.set("bgm_tracks", bgm_arr.to_variant());
 
-            // 3. 影片条目（13 条 .ogv）
+            // 3. 影片条目（G1: 13 条；G2: 8 条含 `moviemode` 贴图按钮）
             let mut mv_arr = Array::<Dictionary>::new();
             for (idx, mv) in core.profile.movies.iter().enumerate() {
                 let mut md = Dictionary::new();
@@ -1591,11 +1734,15 @@ impl Cs2Runtime {
                 md.set("title", mv.title);
                 md.set("unlocked", gs.is_movie_entry_unlocked(mv));
                 md.set("has_ogv", !ogv_path.is_empty());
+                md.set("btn_hg3_asset", mv.btn_hg3_asset);
+                md.set("btn_entry_normal", mv.btn_entry_normal as i64);
+                md.set("btn_entry_hover", mv.btn_entry_hover as i64);
+                md.set("btn_entry_locked", mv.btn_entry_locked as i64);
                 mv_arr.push(&md);
             }
             d.set("movies", mv_arr.to_variant());
 
-            // 4. 场景回想（16 段 #900 沙箱）
+            // 4. 剧情/场景回想（G1: 16 段；G2: 86 段含 `scnselbtn01..06`/`dave_select`/`ss_title` 贴图映射）
             let mut rec_arr = Array::<Dictionary>::new();
             for (idx, rc) in core.profile.recollections.iter().enumerate() {
                 let mut rd = Dictionary::new();
@@ -1606,10 +1753,35 @@ impl Cs2Runtime {
                 rd.set("script_name", rc.script_name);
                 rd.set("kaisou_id", rc.kaisou_id as i64);
                 rd.set("thumb_cg_hint", rc.thumb_cg_hint);
+                rd.set("btn_hg3_asset", rc.btn_hg3_asset);
+                rd.set("btn_entry_normal", rc.btn_entry_normal as i64);
+                rd.set("btn_entry_hover", rc.btn_entry_hover as i64);
+                rd.set("is_hscene", rc.is_hscene);
                 rd.set("unlocked", gs.is_recollection_unlocked(rc));
                 rec_arr.push(&rd);
             }
             d.set("recollections", rec_arr.to_variant());
+
+            // 5. H 场景回想（第二部独立第 5 页签：19 段含 `cg_thum_*` 缩略图映射）
+            let mut hrec_arr = Array::<Dictionary>::new();
+            for (idx, rc) in core.profile.h_recollections.iter().enumerate() {
+                let mut rd = Dictionary::new();
+                rd.set("index", idx as i64);
+                rd.set("id", rc.id as i64);
+                rd.set("hero_group", rc.hero_group);
+                rd.set("title", rc.title);
+                rd.set("script_name", rc.script_name);
+                rd.set("kaisou_id", rc.kaisou_id as i64);
+                rd.set("thumb_cg_hint", rc.thumb_cg_hint);
+                rd.set("btn_hg3_asset", rc.btn_hg3_asset);
+                rd.set("btn_entry_normal", rc.btn_entry_normal as i64);
+                rd.set("btn_entry_hover", rc.btn_entry_hover as i64);
+                rd.set("is_hscene", rc.is_hscene);
+                rd.set("unlocked", gs.is_recollection_unlocked(rc));
+                hrec_arr.push(&rd);
+            }
+            d.set("h_recollections", hrec_arr.to_variant());
+            d.set("has_hscene_tab", core.profile.has_hscene_tab);
             d
         }))
         .unwrap_or_default()
@@ -1695,7 +1867,7 @@ impl Cs2Runtime {
         }));
     }
 
-    /// 设置指定角色语音独立开关并原子落盘。
+    /// 设置指定角色语音独立开关，同步写入全局 `#760..=770`（如当前 Profile 绑定）并原子落盘。
     #[func]
     pub fn set_char_enabled(&mut self, char_id: i64, enabled: bool) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -1705,6 +1877,9 @@ impl Cs2Runtime {
                     .prefs
                     .char_enabled
                     .insert(char_id as i32, enabled);
+                core.vm
+                    .global_state
+                    .sync_char_volumes_to_global_vars(&core.profile);
                 let _ = core.save_mgr.save_global_state(&core.vm.global_state);
             }
         }));
@@ -1775,6 +1950,15 @@ impl Cs2Runtime {
                 .is_ok()
         }))
         .unwrap_or(false)
+    }
+
+    /// 原生进程级立即退出（用于 iOS / TrollStore 平台规避 Godot `get_tree().quit()` 空操作与 `OS.kill()` 不可靠问题）。
+    ///
+    /// 调用前会再次同步原子落盘 `GlobalState`，确认进度无损后直接调用标准 POSIX `std::process::exit(code)`。
+    #[func]
+    pub fn force_exit_process(&mut self, code: i32) {
+        let _ = self.save_global_state();
+        std::process::exit(code);
     }
 
     /// 主线程纹理获取/上传接口（优先命中 160MB GPU LRU → 命中后台预取池 → 同步解码，上传即 `drop(rgba)`）。
@@ -2281,6 +2465,11 @@ fn delta_to_godot_dict(delta: &VmTickDelta, chapter_title: &str) -> Dictionary {
     d.set("speaker", delta.speaker.as_str());
     d.set("plain_text", delta.richtext.plain_text.as_str());
     d.set("novel_mode", delta.novel_mode);
+    d.set("window_mode", delta.window_mode.as_str());
+    d.set(
+        "is_meswnd02",
+        !delta.novel_mode && delta.window_mode.eq_ignore_ascii_case("meswnd02"),
+    );
     d.set("frame_visible", delta.frame_visible);
     d.set("is_current_read", delta.is_current_read);
     d.set("auto_save_requested", delta.auto_save_requested);

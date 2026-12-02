@@ -19,7 +19,7 @@ config/icon="res://assets/icons/app_icon.png"
 
 window/size/viewport_width=1024
 window/size/viewport_height=576
-window/handheld/orientation=6
+window/handheld/orientation=4
 window/stretch/mode="canvas_items"
 window/stretch/aspect="keep"
 

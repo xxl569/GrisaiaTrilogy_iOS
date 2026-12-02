@@ -34,7 +34,7 @@ echo  输出包 : %OUT_IPA%
 echo ============================================================
 
 echo [1/3] 导出最新 Godot 4.3 PCK ...
-python "%REPO_DIR%tools\package_trollstore_ipa.py" export-pck --godot "%GODOT_EXE%" --project "%REPO_DIR%project" --preset "iOS" --output "%OUT_PCK%"
+python "%REPO_DIR%tools\package_trollstore_ipa.py" export-pck --godot "%GODOT_EXE%" --project "%REPO_DIR%project" --preset "iOS" --profile grisaia1 --output "%OUT_PCK%"
 if errorlevel 1 (
     echo [FAIL] export-pck 失败！
     pause

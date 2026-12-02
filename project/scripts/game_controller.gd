@@ -12,6 +12,8 @@ signal delta_applied(delta: Dictionary)
 signal log_requested_signal
 
 const DEFAULT_G1_ASSETS := "U:/anti/yz/raw_games/果实"
+const DEFAULT_G2_ASSETS := "U:/anti/yz/raw_games/迷宫"
+const DEFAULT_G2_RAW_ASSETS := "U:/anti/yz/raw_games/灰色的迷宫/灰色的迷宫"
 const BYOA_CORE_ARCHIVES := [
 	"image.int",
 	"scene.int",
@@ -34,6 +36,32 @@ const BYOA_G1_PCM_ARCHIVES := [
 ]
 const BYOA_UIF_FILE := "uif_config.json"
 
+const BYOA_G2_CORE_ARCHIVES := [
+	"image.int",
+	"scene.int",
+	"bgm.int",
+	"se.int",
+	"config.int",
+	"fes.int",
+]
+const BYOA_G2_PCM_ARCHIVES := [
+	"pcm_a.int",
+	"pcm_b.int",
+	"pcm_c.int",
+	"pcm_d.int",
+	"pcm_e.int",
+	"pcm_f.int",
+	"pcm_g.int",
+	"pcm_h.int",
+	"pcm_i.int",
+	"pcm_j.int",
+	"pcm_k.int",
+	"pcm_l.int",
+	"pcm_m.int",
+]
+const BYOA_G2_EVB_FILE := "Grisaia2_cn.cpk"
+const BYOA_G2_EXPECTED_MOVIES := 8
+
 var runtime: Node = null
 var audio_mgr: AudioManager = null
 var stage_layer: StageLayer = null
@@ -44,8 +72,10 @@ var modal_layer: ModalLayer = null
 var _initialized: bool = false
 var _awaiting_byoa: bool = false
 var _last_byoa_report: Dictionary = {}
+var _profile_meta: Dictionary = {}
 var _in_gameplay: bool = false
 var _in_recollection: bool = false
+var _return_to_short_stories: bool = false
 var _extra_movie_playing: bool = false
 var _panel_opened_from_title: bool = false
 var _pending_confirm_payload: Dictionary = {}
@@ -55,10 +85,12 @@ var _log_trigger_count: int = 0
 var _cli_opts: Dictionary = {}
 var _runtime_errors: Array[String] = []
 var _smoke_exit_remaining: float = -1.0
+var _is_quitting: bool = false
 
 
 func _ready() -> void:
 	_cli_opts = _parse_cli_args()
+	_enforce_platform_window_and_orientation(_cli_opts)
 	_ensure_scene_nodes()
 	_wire_signals()
 
@@ -70,6 +102,32 @@ func _ready() -> void:
 		return
 
 	_attempt_boot_with_byoa_preflight(false, false)
+
+
+func _resolve_profile_window_title(profile_id: String) -> String:
+	match profile_id.strip_edges().to_lower():
+		"grisaia2":
+			return "灰色的迷宫"
+		"grisaia3":
+			return "灰色的乐园"
+		_:
+			return "灰色的果实"
+
+
+func _enforce_platform_window_and_orientation(opts: Dictionary) -> void:
+	var is_ios := OS.has_feature("ios") or OS.get_name() == "iOS"
+	if is_ios:
+		# 三重横屏锁（project.godot + Info.plist + 运行时 DisplayServer），防止 iOS 15/16 竖握启动或切后台回竖屏
+		DisplayServer.screen_set_orientation(DisplayServer.SCREEN_SENSOR_LANDSCAPE)
+		return
+	if DisplayServer.get_name() != "headless":
+		var pid := str(opts.get("profile", _get_default_profile())).strip_edges().to_lower()
+		if pid.is_empty():
+			pid = _get_default_profile()
+		var win_title := _resolve_profile_window_title(pid)
+		if get_window() != null:
+			get_window().title = win_title
+		DisplayServer.window_set_title(win_title)
 
 
 func _ensure_scene_nodes() -> void:
@@ -146,6 +204,17 @@ func _wire_signals() -> void:
 	modal_layer.extra_panel.play_extra_movie_requested.connect(_on_extra_play_movie)
 	modal_layer.extra_panel.start_recollection_requested.connect(_on_extra_start_recollection)
 
+	modal_layer.scenario_select_panel.scenario_selected.connect(_on_scenario_selected)
+	modal_layer.scenario_select_panel.short_stories_requested.connect(_on_open_short_stories_requested)
+	modal_layer.scenario_select_panel.back_requested.connect(_on_scenario_back_to_title)
+	modal_layer.scenario_select_panel.title_requested.connect(_on_scenario_back_to_title)
+	modal_layer.scenario_select_panel.game_end_requested.connect(_on_scenario_game_end_requested)
+
+	modal_layer.short_story_panel.short_story_selected.connect(_on_short_story_selected)
+	modal_layer.short_story_panel.back_requested.connect(_on_short_story_back_to_scenario)
+	modal_layer.short_story_panel.title_requested.connect(_on_scenario_back_to_title)
+	modal_layer.short_story_panel.game_end_requested.connect(_on_scenario_game_end_requested)
+
 	hud_layer.advance_requested.connect(_on_hud_advance_requested)
 	hud_layer.stop_skip_auto_requested.connect(_on_stop_skip_auto)
 	hud_layer.open_log_requested.connect(_on_open_log_requested)
@@ -157,9 +226,28 @@ func _wire_signals() -> void:
 	choice_movie_layer.eyecatch_completed.connect(_on_eyecatch_completed)
 
 
+func _get_default_profile() -> String:
+	var cfg := str(ProjectSettings.get_setting("application/config/grisaia_default_profile", "")).strip_edges().to_lower()
+	if cfg == "grisaia1" or cfg == "grisaia2" or cfg == "grisaia3":
+		return cfg
+	return "grisaia1"
+
+
+func _get_title_bgm() -> String:
+	var b := str(_profile_meta.get("title_bgm", "")).strip_edges()
+	if not b.is_empty():
+		return b
+	if runtime != null and _initialized and runtime.has_method("get_vm_state"):
+		var st: Dictionary = runtime.call("get_vm_state")
+		var tb := str(st.get("title_bgm", "")).strip_edges()
+		if not tb.is_empty():
+			return tb
+	return "bgm01"
+
+
 func _parse_cli_args() -> Dictionary:
 	var opts := {
-		"profile": "grisaia1",
+		"profile": _get_default_profile(),
 		"script": "",
 		"skip_intro": false,
 		"assets_dir": "",
@@ -309,9 +397,13 @@ func _has_core_byoa_archives(dir_path: String) -> bool:
 	return has_image
 
 
-## 校验目录本身是否已包含内联汉化底座（非空 UPDATE01.INT 或 uif_config.json，大小写不敏感）。
+## 校验目录本身是否已包含内联汉化底座（G1: UPDATE01.INT/uif_config.json；G2: Grisaia2_cn.cpk）。
 func _has_inline_patch_assets(dir_path: String) -> bool:
-	return (not _find_file_ci(dir_path, "UPDATE01.INT", true).is_empty()) or (not _find_file_ci(dir_path, "uif_config.json", true).is_empty())
+	return (
+		(not _find_file_ci(dir_path, "UPDATE01.INT", true).is_empty())
+		or (not _find_file_ci(dir_path, "uif_config.json", true).is_empty())
+		or (not _find_file_ci(dir_path, BYOA_G2_EVB_FILE, true).is_empty())
+	)
 
 
 ## 在指定 user:// 根目录下按冻结优先级探测 BYOA 目录（支持 iOS Documents/ 多形态与单元测试注入）。
@@ -325,11 +417,15 @@ func _auto_detect_assets_dir_from_root(user_root: String, profile_id: String, al
 		if not byoa_prof.is_empty():
 			candidates.append(byoa_prof)
 
-	# 2. user://果实（仅第一部）
+	# 2. 作品专属中文短目录（G1: 果实；G2: 迷宫）
 	if profile_id == "grisaia1":
 		var cn_dir := _find_subdir_ci(user_root, "果实")
 		if not cn_dir.is_empty():
 			candidates.append(cn_dir)
+	elif profile_id == "grisaia2":
+		var cn_dir2 := _find_subdir_ci(user_root, "迷宫")
+		if not cn_dir2.is_empty():
+			candidates.append(cn_dir2)
 
 	# 3. user://<profile>
 	var prof_dir := _find_subdir_ci(user_root, profile_id)
@@ -343,9 +439,15 @@ func _auto_detect_assets_dir_from_root(user_root: String, profile_id: String, al
 		if _has_core_byoa_archives(cand):
 			return cand
 
-	# 5. 仅 Windows PC 开发环境回退纯净单目录（iOS/移动端绝不探测 Windows 盘符，且绝不再回退原盘“灰色的果实”）
-	if allow_pc_fallback and profile_id == "grisaia1" and DirAccess.dir_exists_absolute(DEFAULT_G1_ASSETS):
-		return DEFAULT_G1_ASSETS
+	# 5. 仅 Windows PC 开发环境回退本地目录（iOS/移动端绝不探测 Windows 盘符）
+	if allow_pc_fallback:
+		if profile_id == "grisaia1" and DirAccess.dir_exists_absolute(DEFAULT_G1_ASSETS):
+			return DEFAULT_G1_ASSETS
+		if profile_id == "grisaia2":
+			if DirAccess.dir_exists_absolute(DEFAULT_G2_ASSETS) and _has_core_byoa_archives(DEFAULT_G2_ASSETS):
+				return DEFAULT_G2_ASSETS
+			if DirAccess.dir_exists_absolute(DEFAULT_G2_RAW_ASSETS) and _has_core_byoa_archives(DEFAULT_G2_RAW_ASSETS):
+				return DEFAULT_G2_RAW_ASSETS
 	return ""
 
 
@@ -364,12 +466,19 @@ func _count_byoa_hits_in_dir(dir_path: String, profile_id: String) -> int:
 	if da == null:
 		return 0
 	var wanted := {}
-	for fn in BYOA_CORE_ARCHIVES:
-		wanted[str(fn).to_lower()] = true
-	if profile_id == "grisaia1":
-		wanted[BYOA_UIF_FILE.to_lower()] = true
-		for pfn in BYOA_G1_PCM_ARCHIVES:
+	if profile_id == "grisaia2":
+		for fn in BYOA_G2_CORE_ARCHIVES:
+			wanted[str(fn).to_lower()] = true
+		wanted[BYOA_G2_EVB_FILE.to_lower()] = true
+		for pfn in BYOA_G2_PCM_ARCHIVES:
 			wanted[str(pfn).to_lower()] = true
+	else:
+		for fn in BYOA_CORE_ARCHIVES:
+			wanted[str(fn).to_lower()] = true
+		if profile_id == "grisaia1":
+			wanted[BYOA_UIF_FILE.to_lower()] = true
+			for pfn in BYOA_G1_PCM_ARCHIVES:
+				wanted[str(pfn).to_lower()] = true
 	var hits := 0
 	da.list_dir_begin()
 	var item := da.get_next()
@@ -386,9 +495,9 @@ func _count_byoa_hits_in_dir(dir_path: String, profile_id: String) -> int:
 
 ## 选择用于 BYOA 指引页展示的候选扫描目录（按与 _auto_detect_assets_dir_from_root 一致的候选集，优先选命中文件最多的目录，避免空目录遮挡进度）。
 func _resolve_byoa_scan_dir_from_root(user_root: String, opts: Dictionary, allow_pc_fallback: bool) -> String:
-	var profile_id := str(opts.get("profile", "grisaia1")).strip_edges().to_lower()
+	var profile_id := str(opts.get("profile", _get_default_profile())).strip_edges().to_lower()
 	if profile_id.is_empty():
-		profile_id = "grisaia1"
+		profile_id = _get_default_profile()
 	var explicit := str(opts.get("assets_dir", "")).strip_edges()
 	if not explicit.is_empty():
 		return explicit
@@ -407,6 +516,10 @@ func _resolve_byoa_scan_dir_from_root(user_root: String, opts: Dictionary, allow
 		var cn_dir := _find_subdir_ci(user_root, "果实")
 		if not cn_dir.is_empty():
 			existing_candidates.append(cn_dir)
+	elif profile_id == "grisaia2":
+		var cn_dir2 := _find_subdir_ci(user_root, "迷宫")
+		if not cn_dir2.is_empty():
+			existing_candidates.append(cn_dir2)
 	var prof_dir := _find_subdir_ci(user_root, profile_id)
 	if not prof_dir.is_empty():
 		existing_candidates.append(prof_dir)
@@ -422,12 +535,38 @@ func _resolve_byoa_scan_dir_from_root(user_root: String, opts: Dictionary, allow
 	if best_hits > 0:
 		return best_dir
 
-	# 若全部候选目录均为空，则优先展示已创建的专用目录（果实 -> byoa/<profile> -> <profile> -> user://）
 	if profile_id == "grisaia1":
 		var cn_empty := _find_subdir_ci(user_root, "果实")
 		if not cn_empty.is_empty():
 			return cn_empty
+	elif profile_id == "grisaia2":
+		var cn_empty2 := _find_subdir_ci(user_root, "迷宫")
+		if not cn_empty2.is_empty():
+			return cn_empty2
 	return existing_candidates[0] if not existing_candidates.is_empty() else user_root
+
+
+func _count_ogv_in_dir(scan_dir: String) -> int:
+	if scan_dir.is_empty() or not DirAccess.dir_exists_absolute(scan_dir):
+		return 0
+	var mdir := _find_subdir_ci(scan_dir, "movie")
+	if mdir.is_empty():
+		mdir = _find_subdir_ci(scan_dir, "movies")
+	if mdir.is_empty():
+		return 0
+	var da := DirAccess.open(mdir)
+	if da == null:
+		return 0
+	var cnt := 0
+	da.list_dir_begin()
+	var item := da.get_next()
+	while not item.is_empty():
+		if not da.current_is_dir() and item.to_lower().ends_with(".ogv"):
+			if _file_size_positive(mdir.path_join(item)):
+				cnt += 1
+		item = da.get_next()
+	da.list_dir_end()
+	return cnt
 
 
 func _resolve_byoa_scan_dir(opts: Dictionary) -> String:
@@ -438,9 +577,9 @@ func _resolve_byoa_scan_dir(opts: Dictionary) -> String:
 
 ## 在调用 Cs2Runtime.init_engine* 前执行轻量资产完备性预检（大小写不敏感，零重度解包，不触发 Rust 初始化）。
 func inspect_byoa_assets(opts: Dictionary) -> Dictionary:
-	var profile_id := str(opts.get("profile", "grisaia1")).strip_edges().to_lower()
+	var profile_id := str(opts.get("profile", _get_default_profile())).strip_edges().to_lower()
 	if profile_id.is_empty():
-		profile_id = "grisaia1"
+		profile_id = _get_default_profile()
 	var scan_dir := _resolve_byoa_scan_dir(opts)
 	var present_lower: Dictionary = {} # lower_filename -> true (仅非空文件)
 	var pcm_any_count := 0
@@ -460,6 +599,51 @@ func inspect_byoa_assets(opts: Dictionary) -> Dictionary:
 							pcm_any_count += 1
 				item = da.get_next()
 			da.list_dir_end()
+
+	if profile_id == "grisaia2":
+		var missing_g2: Array[String] = []
+		var found_g2_base := 0
+		for fname in BYOA_G2_CORE_ARCHIVES:
+			if present_lower.has(str(fname).to_lower()):
+				found_g2_base += 1
+			else:
+				missing_g2.append(str(fname))
+		var has_evb := present_lower.has(BYOA_G2_EVB_FILE.to_lower())
+		if not has_evb:
+			missing_g2.append(BYOA_G2_EVB_FILE)
+
+		var g2_pcm_expected := BYOA_G2_PCM_ARCHIVES.size()
+		var g2_pcm_found := 0
+		var missing_g2_pcm: Array[String] = []
+		for pfname in BYOA_G2_PCM_ARCHIVES:
+			if present_lower.has(str(pfname).to_lower()):
+				g2_pcm_found += 1
+			else:
+				missing_g2_pcm.append(str(pfname))
+		if missing_g2_pcm.size() == g2_pcm_expected:
+			missing_g2.append("pcm_a..m.int（共缺 %d 卷语音包）" % g2_pcm_expected)
+		else:
+			for mp in missing_g2_pcm:
+				missing_g2.append(mp)
+
+		var ogv_found := _count_ogv_in_dir(scan_dir)
+		var g2_found_core := found_g2_base + g2_pcm_found
+		var g2_total_core := BYOA_G2_CORE_ARCHIVES.size() + g2_pcm_expected
+		var g2_ready := (found_g2_base == BYOA_G2_CORE_ARCHIVES.size()) and has_evb and (g2_pcm_found == g2_pcm_expected)
+		return {
+			"profile": profile_id,
+			"scanned_dir": scan_dir,
+			"ready": g2_ready,
+			"found_core_count": g2_found_core,
+			"total_core_count": g2_total_core,
+			"pcm_found_count": maxi(g2_pcm_found, pcm_any_count),
+			"pcm_expected_count": g2_pcm_expected,
+			"has_uif": false,
+			"has_evb": has_evb,
+			"ogv_found_count": ogv_found,
+			"ogv_expected_count": BYOA_G2_EXPECTED_MOVIES,
+			"missing_files": missing_g2,
+		}
 
 	if profile_id != "grisaia1":
 		var has_scene := present_lower.has("scene.int")
@@ -586,9 +770,10 @@ func _on_byoa_rescan_requested() -> void:
 func initialize_from_options(opts: Dictionary) -> bool:
 	if runtime == null:
 		return false
-	var profile_id := str(opts.get("profile", "grisaia1")).strip_edges().to_lower()
+	var profile_id := str(opts.get("profile", _get_default_profile())).strip_edges().to_lower()
 	if profile_id.is_empty():
-		profile_id = "grisaia1"
+		profile_id = _get_default_profile()
+	_enforce_platform_window_and_orientation({"profile": profile_id})
 
 	var assets_dir := str(opts.get("assets_dir", "")).strip_edges()
 	var explicit_assets_dir := not assets_dir.is_empty()
@@ -636,6 +821,8 @@ func initialize_from_options(opts: Dictionary) -> bool:
 	if win != null and (lw != 1024 or lh != 576):
 		win.content_scale_size = Vector2i(lw, lh)
 
+	_profile_meta = runtime.call("get_profile_metadata") if runtime.has_method("get_profile_metadata") else {}
+
 	audio_mgr.setup(runtime)
 	stage_layer.setup(runtime, lw, lh)
 	hud_layer.setup(runtime, lw, lh)
@@ -658,6 +845,7 @@ func start_intro_flow() -> void:
 func enter_title_screen() -> void:
 	_in_gameplay = false
 	_in_recollection = false
+	_return_to_short_stories = false
 	_extra_movie_playing = false
 	_panel_opened_from_title = false
 	if runtime != null:
@@ -673,8 +861,8 @@ func enter_title_screen() -> void:
 	hud_layer.set_hud_enabled(false)
 	stage_layer.clear_all_slots()
 	modal_layer.show_title()
-	# 标题页 BGM（bgm01 为第一部经典主旋律）与标题 System Voice
-	audio_mgr.apply_audio_deltas([{"op": "play_bgm", "name": "bgm01", "volume": 0.9, "fade_ms": 400, "loop_all": true}])
+	# 标题页 BGM Profile 化（G1: bgm01；G2: bgm67）与标题 System Voice
+	audio_mgr.apply_audio_deltas([{"op": "play_bgm", "name": _get_title_bgm(), "volume": 0.9, "fade_ms": 400, "loop_all": true}])
 	audio_mgr.play_sysvoice_event("title")
 
 
@@ -682,6 +870,7 @@ func start_new_game_flow() -> void:
 	if not _initialized:
 		return
 	_in_recollection = false
+	_return_to_short_stories = false
 	_extra_movie_playing = false
 	_panel_opened_from_title = false
 	modal_layer.hide_title()
@@ -700,10 +889,11 @@ func start_new_game_flow() -> void:
 	_apply_vm_delta(delta)
 
 
-func start_script_directly(script_name: String) -> void:
+func start_script_directly(script_name: String, return_to_ss: bool = false) -> void:
 	if not _initialized:
 		return
 	_in_recollection = false
+	_return_to_short_stories = return_to_ss
 	_extra_movie_playing = false
 	_panel_opened_from_title = false
 	modal_layer.cancel_intro_silently()
@@ -726,8 +916,14 @@ func start_script_directly(script_name: String) -> void:
 func _on_title_action(action_id: String) -> void:
 	match action_id:
 		"new_game":
-			audio_mgr.play_sysvoice_event("new_game")
-			start_new_game_flow()
+			if bool(_profile_meta.get("has_scenario_select", false)):
+				audio_mgr.play_sysvoice_event("scenario_select")
+				_panel_opened_from_title = true
+				modal_layer.hide_title()
+				modal_layer.scenario_select_panel.open_panel()
+			else:
+				audio_mgr.play_sysvoice_event("new_game")
+				start_new_game_flow()
 		"continue":
 			audio_mgr.play_sysvoice_event("continue")
 			_panel_opened_from_title = true
@@ -757,9 +953,92 @@ func _on_title_action(action_id: String) -> void:
 
 
 func _save_global_and_quit() -> void:
+	if _is_quitting:
+		return
+	_is_quitting = true
+	# 1. 严格同步原子落盘全局状态（*.tmp -> sync_all -> rename），防止强退丢失进度
 	if runtime != null:
 		runtime.call("save_global_state")
+	# 2. 立即隐藏确认框并静音/停止全部音视频，防止退出瞬间 CoreAudio 爆音
+	if modal_layer != null:
+		modal_layer.hide_generic_confirm()
+	if choice_movie_layer != null:
+		choice_movie_layer.stop_movie_immediately(false)
+		choice_movie_layer.stop_eyecatch_immediately(false)
+	if audio_mgr != null:
+		audio_mgr.stop_all()
+	AudioServer.set_bus_mute(0, true)
+	# 3. iOS 平台 get_tree().quit() 为空操作，排空 50ms 静音缓冲后优先走 Rust POSIX exit(0)，再以 quit/OS.kill 兜底
+	if OS.has_feature("ios") or OS.get_name() == "iOS":
+		await get_tree().create_timer(0.05).timeout
+		if runtime != null and runtime.has_method("force_exit_process"):
+			runtime.call("force_exit_process", 0)
+		get_tree().quit(0)
+		OS.kill(OS.get_process_id())
+		return
 	get_tree().quit(0)
+
+
+func _on_scenario_selected(script_name: String) -> void:
+	if script_name.is_empty():
+		return
+	start_script_directly(script_name, false)
+
+
+func _on_open_short_stories_requested() -> void:
+	modal_layer.scenario_select_panel.close_panel()
+	modal_layer.short_story_panel.open_panel()
+
+
+func _on_short_story_selected(script_name: String, _story_id: int) -> void:
+	if script_name.is_empty():
+		return
+	start_script_directly(script_name, true)
+
+
+func _on_short_story_back_to_scenario() -> void:
+	modal_layer.short_story_panel.close_panel()
+	modal_layer.scenario_select_panel.open_panel()
+
+
+func _on_scenario_back_to_title() -> void:
+	modal_layer.scenario_select_panel.close_panel()
+	modal_layer.short_story_panel.close_panel()
+	_panel_opened_from_title = false
+	modal_layer.show_title()
+
+
+func _on_scenario_game_end_requested() -> void:
+	audio_mgr.play_sysvoice_event("exit_confirm")
+	var prefs: Dictionary = runtime.call("get_preferences")
+	if bool(prefs.get("confirm_game_end", true)):
+		_pending_confirm_payload = {}
+		modal_layer.show_generic_confirm("title_exit", "结束游戏", "确定要保存全局进度并退出游戏吗？", "退出游戏", "取消")
+	else:
+		_save_global_and_quit()
+
+
+func return_to_short_story_select() -> void:
+	_in_gameplay = false
+	_in_recollection = false
+	_return_to_short_stories = false
+	_extra_movie_playing = false
+	_panel_opened_from_title = true
+	if runtime != null:
+		runtime.call("set_skip_mode", false)
+		runtime.call("set_auto_mode", false)
+	choice_movie_layer.hide_choices()
+	choice_movie_layer.stop_eyecatch_immediately(false)
+	choice_movie_layer.stop_movie_immediately(false)
+	hud_layer.clear_fw_slots()
+	hud_layer.set_hud_enabled(false)
+	stage_layer.clear_all_slots()
+	audio_mgr.stop_all()
+	if runtime != null and runtime.has_method("purge_unused_textures"):
+		runtime.call("purge_unused_textures")
+	modal_layer.hide_title()
+	modal_layer.short_story_panel.open_panel()
+	audio_mgr.apply_audio_deltas([{"op": "play_bgm", "name": _get_title_bgm(), "volume": 0.9, "fade_ms": 400, "loop_all": true}])
 
 
 func _on_hud_advance_requested() -> void:
@@ -948,10 +1227,11 @@ func _on_all_delete_requested() -> void:
 	# All Delete 必须强制弹出确认框，绝不跳过
 	audio_mgr.play_sysvoice_event("all_delete_confirm")
 	_pending_confirm_payload = {}
+	var norm_pages := int(_profile_meta.get("save_normal_pages", 9))
 	modal_layer.show_generic_confirm(
 		"all_delete",
 		"清空全部存档",
-		"确定要删除全部存档槽（01~09 / QL / Auto）吗？\n全局通关、CG 鉴赏与环境设置将被完整保留。",
+		"确定要删除全部存档槽（01~%02d / QL / Auto）吗？\n全局通关、CG 鉴赏与环境设置将被完整保留。" % norm_pages,
 		"全部清空",
 		"取消"
 	)
@@ -1042,9 +1322,9 @@ func exit_recollection_to_extra() -> void:
 	audio_mgr.stop_all()
 	if runtime != null and runtime.has_method("purge_unused_textures"):
 		runtime.call("purge_unused_textures")
-	# 精确恢复 Extra 回想原页码与原女主标签 + Extra BGM
-	modal_layer.extra_panel.open_panel("recollection", true)
-	audio_mgr.play_extra_bgm("bgm01")
+	# 精确恢复 Extra 回想原页签（recollection / hscene）与原分组/页码 + Profile 化标题曲
+	modal_layer.extra_panel.open_panel("", true)
+	audio_mgr.play_extra_bgm(_get_title_bgm())
 
 
 func _on_quick_action(action_id: String) -> void:
@@ -1140,7 +1420,7 @@ func _on_movie_completed(_movie_name: String, _played: bool, _purged_bytes: int)
 	if _extra_movie_playing:
 		_extra_movie_playing = false
 		modal_layer.extra_panel.open_panel("movie", true)
-		audio_mgr.play_extra_bgm("bgm01")
+		audio_mgr.play_extra_bgm(_get_title_bgm())
 		return
 	if runtime == null or not _in_gameplay:
 		return
@@ -1178,6 +1458,12 @@ func _input(event: InputEvent) -> void:
 			elif modal_layer.save_load_panel.visible or modal_layer.config_panel.visible:
 				_on_meta_back_requested()
 				get_viewport().set_input_as_handled()
+			elif modal_layer.short_story_panel.visible:
+				_on_short_story_back_to_scenario()
+				get_viewport().set_input_as_handled()
+			elif modal_layer.scenario_select_panel.visible:
+				_on_scenario_back_to_title()
+				get_viewport().set_input_as_handled()
 			elif modal_layer.extra_panel.visible:
 				if modal_layer.extra_panel.is_cg_fullscreen_active():
 					modal_layer.extra_panel.close_cg_fullscreen()
@@ -1212,7 +1498,8 @@ func _apply_vm_delta(delta: Dictionary) -> void:
 	if audio_arr is Array and not audio_arr.is_empty():
 		audio_mgr.apply_audio_deltas(audio_arr)
 
-	# 3. 富文本 / NVL / Ruby 对白更新
+	# 3. 富文本 / NVL / Ruby 对白更新与 meswnd02 窗口模式同步
+	hud_layer.sync_window_mode_from_delta(delta)
 	var dirty_mask := int(delta.get("dirty_mask", 0))
 	var state_str := str(delta.get("state", "idle"))
 	if (dirty_mask & (1 << 1)) != 0 or (dirty_mask & (1 << 4)) != 0 or state_str == "waiting_click":
@@ -1225,7 +1512,8 @@ func _apply_vm_delta(delta: Dictionary) -> void:
 			hud_layer.reset_gesture_state()
 			var seq := int(delta.get("choice_seq", 0))
 			var opts: Array = delta.get("choices", [])
-			choice_movie_layer.show_choices(seq, opts)
+			var cfes := str(delta.get("choice_fes", ""))
+			choice_movie_layer.show_choices(seq, opts, cfes)
 		"waiting_movie":
 			_on_stop_skip_auto()
 			hud_layer.reset_gesture_state()
@@ -1245,13 +1533,15 @@ func _apply_vm_delta(delta: Dictionary) -> void:
 			else:
 				call_deferred("_on_eyecatch_completed", "", true)
 		"waiting_fes":
-			# 其他轻量过场事件自动推进
+			# 屏蔽 PC 外链 award.fes 与桌面特典 export，其他轻量过场事件自动推进
 			call_deferred("_advance_fes_automatically")
 		"ended_recollection":
 			exit_recollection_to_extra()
 		"ended_to_title":
 			if _in_recollection:
 				exit_recollection_to_extra()
+			elif _return_to_short_stories:
+				return_to_short_story_select()
 			else:
 				enter_title_screen()
 		_:
@@ -1345,6 +1635,8 @@ func _notification(what: int) -> void:
 			if runtime != null and _initialized:
 				runtime.call("save_global_state")
 		NOTIFICATION_APPLICATION_RESUMED, NOTIFICATION_APPLICATION_FOCUS_IN:
+			if OS.has_feature("ios") or OS.get_name() == "iOS":
+				DisplayServer.screen_set_orientation(DisplayServer.SCREEN_SENSOR_LANDSCAPE)
 			if _awaiting_byoa and not _initialized:
 				_attempt_boot_with_byoa_preflight(false, true)
 			if audio_mgr != null:
@@ -1374,4 +1666,6 @@ func get_debug_summary() -> Dictionary:
 		"typewriter": hud_layer.get_typewriter_state() if hud_layer != null else {},
 		"eyecatch": choice_movie_layer.get_eyecatch_debug_state() if choice_movie_layer != null else {},
 		"movie": choice_movie_layer.get_movie_debug_state() if choice_movie_layer != null else {},
+		"dave_select": choice_movie_layer.get_dave_debug_state() if choice_movie_layer != null else {},
+		"profile_meta": _profile_meta.duplicate(true),
 	}

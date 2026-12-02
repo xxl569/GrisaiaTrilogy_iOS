@@ -9,6 +9,7 @@ description = "CatSystem2（灰色三部曲）纯 Rust 核心库：零拷贝 VFS
 encoding_rs = "0.8"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 memmap2 = "0.9"
+png = { version = "0.17", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"

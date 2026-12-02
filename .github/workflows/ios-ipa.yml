@@ -14,7 +14,10 @@ env:
   GODOT_VERSION: "4.3-stable"
   GODOT_TEMPLATES_DIR_NAME: "4.3.stable"
   IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+  GAME_PROFILE: "grisaia1"
+  EXPORT_PRESET: "iOS"
   APP_NAME: "Grisaia1_iOS"
+  ARTIFACT_PREFIX: "Grisaia1"
 
 jobs:
   build-ios-ipa:
@@ -92,9 +95,20 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p project/build/ios artifacts reports
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("tools").resolve()))
+          import package_trollstore_ipa as pkg
+          prof = os.environ["GAME_PROFILE"]
+          cfg = Path("project/project.godot")
+          patched = pkg._patch_project_godot_text(cfg.read_text(encoding="utf-8"), prof)
+          cfg.write_text(patched, encoding="utf-8", newline="\n")
+          print(f"[INFO] project.godot synchronized for profile={prof}")
+          PY
           "${GODOT_BIN}" --headless --path "${PWD}/project" --import --quit || true
-          "${GODOT_BIN}" --headless --path "${PWD}/project" --export-release "iOS" "build/ios/${APP_NAME}.xcodeproj"
-          "${GODOT_BIN}" --headless --path "${PWD}/project" --export-pack "iOS" "${PWD}/artifacts/${APP_NAME}.pck"
+          "${GODOT_BIN}" --headless --path "${PWD}/project" --export-release "${EXPORT_PRESET}" "build/ios/${APP_NAME}.xcodeproj"
+          "${GODOT_BIN}" --headless --path "${PWD}/project" --export-pack "${EXPORT_PRESET}" "${PWD}/artifacts/${APP_NAME}.pck"
           test -d "project/build/ios/${APP_NAME}.xcodeproj"
           test -f "artifacts/${APP_NAME}.pck"
           ls -lh "artifacts/${APP_NAME}.pck"
@@ -104,10 +118,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import re
+          import os, re
           from pathlib import Path
 
-          pbx_path = Path("project/build/ios/Grisaia1_iOS.xcodeproj/project.pbxproj")
+          app_name = os.environ["APP_NAME"]
+          pbx_path = Path(f"project/build/ios/{app_name}.xcodeproj/project.pbxproj")
           assert pbx_path.is_file(), f"Missing pbxproj: {pbx_path}"
           orig = pbx_path.read_text(encoding="utf-8")
           lines = orig.splitlines(keepends=True)
@@ -222,17 +237,19 @@ jobs:
 
           python3 tools/package_trollstore_ipa.py prepare-shell \
             --app "${APP_PATH}" \
-            --output "artifacts/Grisaia1_Shell.zip" \
+            --output "artifacts/${ARTIFACT_PREFIX}_Shell.zip" \
             --strip-pck
 
           python3 tools/package_trollstore_ipa.py package \
-            --app-shell "artifacts/Grisaia1_Shell.zip" \
+            --app-shell "artifacts/${ARTIFACT_PREFIX}_Shell.zip" \
             --pck "artifacts/${APP_NAME}.pck" \
-            --output "artifacts/Grisaia1_TrollStore.ipa" \
+            --profile "${GAME_PROFILE}" \
+            --output "artifacts/${ARTIFACT_PREFIX}_TrollStore.ipa" \
             --entitlements "Entitlements_TrollStore.plist"
 
           python3 tools/package_trollstore_ipa.py verify-ipa \
-            --ipa "artifacts/Grisaia1_TrollStore.ipa" \
+            --ipa "artifacts/${ARTIFACT_PREFIX}_TrollStore.ipa" \
+            --profile "${GAME_PROFILE}" \
             --report "reports/ipa_report.json"
 
           cat reports/ipa_report.json
@@ -240,9 +257,9 @@ jobs:
       - name: Upload TrollStore IPA, Shell.zip & verification report
         uses: actions/upload-artifact@v4
         with:
-          name: Grisaia1_iOS_TrollStore
+          name: ${{ env.APP_NAME }}_TrollStore
           path: |
-            artifacts/Grisaia1_TrollStore.ipa
-            artifacts/Grisaia1_Shell.zip
+            artifacts/${{ env.ARTIFACT_PREFIX }}_TrollStore.ipa
+            artifacts/${{ env.ARTIFACT_PREFIX }}_Shell.zip
             reports/ipa_report.json
           if-no-files-found: error
